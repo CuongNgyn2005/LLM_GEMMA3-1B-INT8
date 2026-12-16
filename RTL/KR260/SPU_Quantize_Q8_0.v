@@ -79,8 +79,11 @@ module SPU_Quantize_Q8_0 #(
         end
     endfunction
 
-    wire signed [15:0] selected_value_w =
-        values_r[INPUT_WIDTH*sample_index_r +: INPUT_WIDTH];
+    // values_r rotates by one sample per step, so the current sample is always
+    // in the low word and no 32:1 sample mux precedes the arithmetic.
+    wire signed [15:0] selected_value_w = values_r[INPUT_WIDTH-1:0];
+    wire [INPUT_WIDTH*BLOCK_SIZE-1:0] values_rotated_w =
+        {values_r[INPUT_WIDTH-1:0], values_r[INPUT_WIDTH*BLOCK_SIZE-1:INPUT_WIDTH]};
     wire [15:0] selected_abs_w = abs16(selected_value_w);
     wire [15:0] max_after_scan_w =
         (selected_abs_w > max_abs_r) ? selected_abs_w : max_abs_r;
@@ -93,8 +96,9 @@ module SPU_Quantize_Q8_0 #(
 
     // One restoring-division bit is generated each cycle.  Quotient shifts
     // left, so there is no variable barrel shifter in the timing-critical path.
+    // dividend_r also shifts left, so its next bit is always the MSB.
     wire [REM_WIDTH-1:0] div_trial_w =
-        {div_remainder_r[REM_WIDTH-2:0], dividend_r[div_bits_left_r - 5'd1]};
+        {div_remainder_r[REM_WIDTH-2:0], dividend_r[DIVIDEND_WIDTH-1]};
     wire div_ge_w = div_trial_w >= {1'b0, max_abs_r};
     wire [REM_WIDTH-1:0] div_remainder_next_w =
         div_ge_w ? (div_trial_w - {1'b0, max_abs_r}) : div_trial_w;
@@ -135,6 +139,7 @@ module SPU_Quantize_Q8_0 #(
 
                 S_FIND_MAX: begin
                     max_abs_r <= max_after_scan_w;
+                    values_r  <= values_rotated_w;
                     if (sample_index_r == BLOCK_SIZE - 1) begin
                         scale_amax     <= max_after_scan_w;
                         zero_block     <= (max_after_scan_w == 16'd0);
@@ -168,7 +173,9 @@ module SPU_Quantize_Q8_0 #(
                 S_DIVIDE: begin
                     div_remainder_r <= div_remainder_next_w;
                     div_quotient_r  <= div_quotient_next_w;
+                    dividend_r      <= {dividend_r[DIVIDEND_WIDTH-2:0], 1'b0};
                     if (div_bits_left_r == 5'd1) begin
+                        values_r <= values_rotated_w;
                         qs_out[OUTPUT_WIDTH*sample_index_r +: OUTPUT_WIDTH] <=
                             signed_quantized_byte(sign_r, div_quotient_next_w);
                         if (sample_index_r == BLOCK_SIZE - 1) begin

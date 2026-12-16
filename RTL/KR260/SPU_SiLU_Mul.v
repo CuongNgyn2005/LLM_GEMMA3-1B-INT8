@@ -47,9 +47,14 @@ module SPU_SiLU_Mul #(
     reg lane_active_r;
     reg signed [15:0] gate_q8_r;
     reg signed [15:0] up_q8_r;
-    reg signed [31:0] sigmoid_q15_r;
-    reg signed [47:0] silu_q8_r;
-    reg signed [47:0] result_q8_r;
+    // Exact widths: sigmoid is 0..32768, so |silu| never exceeds |gate| and fits
+    // INT16.  Both products then fit one DSP each instead of a DSP cascade.
+    reg signed [16:0] sigmoid_q15_r;
+    reg signed [15:0] silu_q8_r;
+    reg signed [23:0] result_q8_r;
+
+    wire signed [32:0] silu_product_w = gate_q8_r * sigmoid_q15_r;
+    wire signed [31:0] result_product_w = silu_q8_r * up_q8_r;
 
     function signed [15:0] sat16;
         input signed [47:0] value;
@@ -76,9 +81,9 @@ module SPU_SiLU_Mul #(
             lane_active_r <= 1'b0;
             gate_q8_r <= 16'sd0;
             up_q8_r <= 16'sd0;
-            sigmoid_q15_r <= 32'sd0;
-            silu_q8_r <= 48'sd0;
-            result_q8_r <= 48'sd0;
+            sigmoid_q15_r <= 17'sd0;
+            silu_q8_r <= 16'sd0;
+            result_q8_r <= 24'sd0;
         end else begin
             done <= 1'b0;
 
@@ -113,13 +118,13 @@ module SPU_SiLU_Mul #(
 
                 S_MUL: begin
                     busy <= 1'b1;
-                    silu_q8_r <= ($signed(gate_q8_r) * sigmoid_q15_r) >>> 15;
+                    silu_q8_r <= silu_product_w[30:15];
                     state_r <= S_WRITE;
                 end
 
                 S_WRITE: begin
                     busy <= 1'b1;
-                    result_q8_r <= (silu_q8_r * $signed(up_q8_r)) >>> 8;
+                    result_q8_r <= result_product_w[31:8];
                     state_r <= S_COMMIT;
                 end
 

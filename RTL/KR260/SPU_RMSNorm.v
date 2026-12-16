@@ -32,14 +32,15 @@ module SPU_RMSNorm #(
 );
     localparam integer LANES = AXI_DATA_WIDTH / 16;
 
-    localparam [1:0] S_IDLE  = 2'd0;
-    localparam [1:0] S_MUL_A = 2'd1;
-    localparam [1:0] S_MUL_B = 2'd2;
-    localparam [1:0] S_WRITE = 2'd3;
+    localparam [2:0] S_IDLE  = 3'd0;
+    localparam [2:0] S_MUL_A = 3'd1;
+    localparam [2:0] S_MUL_B = 3'd2;
+    localparam [2:0] S_WRITE = 3'd3;
+    localparam [2:0] S_SUM   = 3'd4;
 
     assign supported = 1'b1;
 
-    reg [1:0] state_r;
+    reg [2:0] state_r;
     reg [2:0] lane_idx_r;
     reg [AXI_DATA_WIDTH-1:0] input_word_r;
     reg [AXI_DATA_WIDTH-1:0] weight_word_r;
@@ -59,8 +60,13 @@ module SPU_RMSNorm #(
     // Keep the normalization multiplier off the FSM-state enable path.  The
     // operands are already registered one state earlier, and S_WRITE
     // consumes norm_product_r one cycle after this product is captured.
-    wire signed [62:0] norm_product_exact_w =
-        value_weight_r * $signed({1'b0, inv_rms_q15_r[30:0]});
+    // The 32x31 product is split at bit 17 of inv_rms_q15: two registered
+    // partial products (S_MUL_B), then one addition (S_SUM).
+    reg signed [49:0] norm_part_lo_r;
+    reg signed [46:0] norm_part_hi_r;
+    wire signed [62:0] norm_part_lo_ext_w = norm_part_lo_r;
+    wire signed [62:0] norm_part_hi_ext_w = {norm_part_hi_r[45:0], 17'd0};
+    wire signed [62:0] norm_product_exact_w = norm_part_lo_ext_w + norm_part_hi_ext_w;
     wire signed [63:0] norm_product_w =
         {norm_product_exact_w[62], norm_product_exact_w};
 
@@ -93,9 +99,13 @@ module SPU_RMSNorm #(
             weight_ext_r <= 16'sd0;
             value_weight_r <= 32'sd0;
             norm_product_r <= 64'sd0;
+            norm_part_lo_r <= 50'sd0;
+            norm_part_hi_r <= 47'sd0;
             sumsq_product_r <= 64'd0;
         end else begin
             done <= 1'b0;
+            norm_part_lo_r <= value_weight_r * $signed({1'b0, inv_rms_q15_r[16:0]});
+            norm_part_hi_r <= value_weight_r * $signed({1'b0, inv_rms_q15_r[30:17]});
             norm_product_r <= lane_active_r ? norm_product_w : 64'sd0;
 
             case (state_r)
@@ -130,6 +140,11 @@ module SPU_RMSNorm #(
                     if (lane_active_r) begin
                         word_sumsq_q16 <= word_sumsq_q16 + sumsq_product_r;
                     end
+                    state_r <= S_SUM;
+                end
+
+                S_SUM: begin
+                    busy <= 1'b1;
                     state_r <= S_WRITE;
                 end
 

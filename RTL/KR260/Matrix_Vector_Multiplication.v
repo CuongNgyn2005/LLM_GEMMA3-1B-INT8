@@ -124,6 +124,18 @@ module Matrix_Vector_Multiplication #(
     input  wire [AXI_DATA_WIDTH-1:0]         mm_wr_data,
     input  wire [(AXI_DATA_WIDTH/8)-1:0]     mm_wr_strb,
 
+    // Port 2 (s01_axi) carries only compact ODD row pairs.  The index is the
+    // 16-byte word index inside the port 2 WEIGHT window.
+    input  wire                              p2_wr_en,
+    input  wire [13:0]                       p2_wr_index,
+    input  wire [AXI_DATA_WIDTH-1:0]         p2_wr_data,
+    input  wire [(AXI_DATA_WIDTH/8)-1:0]     p2_wr_strb,
+    // One-cycle pulses for the dual-port weight counters in AXI4_Mapping.
+    output reg                               wr_p1_compact_accept,
+    output reg                               wr_p2_accept,
+    output reg                               wr_p2_bank_reject,
+    output reg                               wr_p2_collision,
+
     input  wire                              mm_rd_en,
     input  wire [1:0]                        mm_rd_region,
     input  wire [31:0]                       mm_rd_index,
@@ -147,7 +159,7 @@ module Matrix_Vector_Multiplication #(
     localparam AXI_BYTE_COUNT       = AXI_DATA_WIDTH / 8;
     localparam BANK_COUNT           = 2;
     localparam ACT_BYTE_COUNT       = ACT_BEAT_WIDTH / 8;
-    localparam WEIGHT_BANKS         = 4;
+    localparam WEIGHT_BANKS         = 2;
     localparam WEIGHT_BANK_WIDTH    = WEIGHT_BEAT_WIDTH / WEIGHT_BANKS;
     localparam WEIGHT_BANK_BYTES    = WEIGHT_BANK_WIDTH / 8;
     localparam RESULT_BYTE_COUNT    = ACC_WIDTH / 8;
@@ -161,7 +173,8 @@ module Matrix_Vector_Multiplication #(
     localparam RESULT_ADDR_WIDTH    = clog2(RESULT_WORD_DEPTH);
     localparam WEIGHT_DEPTH         = MAX_ROWS * MAX_COL_BEATS;
     localparam WEIGHT_ADDR_WIDTH    = clog2(WEIGHT_DEPTH);
-    // Each 32-bit lane has eight SDP UltraRAM row-slot leaves.  The external
+    // Each 64-bit half of the weight beat has eight SDP UltraRAM row-slot leaves
+    // (64 of 72 URAM data bits used).  The external
     // P2 payload remains pair-interleaved, while the write path maps each word
     // into row[2:0] and (row >> 3)*col_beats + beat.  Eight 4K leaves replace
     // the former four 8K row-slot leaves, retaining the same total weight capacity.
@@ -249,6 +262,7 @@ module Matrix_Vector_Multiplication #(
     reg [31:0]                  wr_pipe_index_r;
     reg                         wr_pipe_bank_r;
     reg [15:0]                  wr_pipe_col_beats_r;
+    reg                         wr_pipe_compact_r;
     localparam WEIGHT_DIV_STAGES = 14;
     reg [WEIGHT_DIV_STAGES-1:0]  weight_div_valid_r;
     reg [7:0]                    weight_div_rem_r [0:WEIGHT_DIV_STAGES-1];
@@ -257,6 +271,7 @@ module Matrix_Vector_Multiplication #(
     reg [15:0]                   weight_div_col_beats_r [0:WEIGHT_DIV_STAGES-1];
     reg                          weight_div_parity_r [0:WEIGHT_DIV_STAGES-1];
     reg                          weight_div_bank_r [0:WEIGHT_DIV_STAGES-1];
+    reg                          weight_div_compact_r [0:WEIGHT_DIV_STAGES-1];
     reg [AXI_DATA_WIDTH-1:0]     weight_div_data_r [0:WEIGHT_DIV_STAGES-1];
     reg [(AXI_DATA_WIDTH/8)-1:0] weight_div_strb_r [0:WEIGHT_DIV_STAGES-1];
     reg                          weight_map_delta_valid_r;
@@ -266,6 +281,7 @@ module Matrix_Vector_Multiplication #(
     reg [15:0]                   weight_map_delta_col_beats_r;
     reg                          weight_map_delta_parity_r;
     reg                          weight_map_delta_bank_r;
+    reg                          weight_map_delta_compact_r;
     reg [AXI_DATA_WIDTH-1:0]     weight_map_delta_data_r;
     reg [(AXI_DATA_WIDTH/8)-1:0] weight_map_delta_strb_r;
     reg                          weight_map_base_valid_r;
@@ -274,6 +290,7 @@ module Matrix_Vector_Multiplication #(
     reg [1:0]                    weight_map_base_pair_mod4_r;
     reg                          weight_map_base_parity_r;
     reg                          weight_map_base_bank_r;
+    reg                          weight_map_base_compact_r;
     reg [AXI_DATA_WIDTH-1:0]     weight_map_base_data_r;
     reg [(AXI_DATA_WIDTH/8)-1:0] weight_map_base_strb_r;
     reg                         weight_map_valid_r;
@@ -296,6 +313,21 @@ module Matrix_Vector_Multiplication #(
     reg [WEIGHT_LOCAL_ADDR_WIDTH-1:0] weight_leaf_stage_addr_r [0:BANK_COUNT-1];
     reg [AXI_DATA_WIDTH-1:0]    weight_leaf_stage_data_r [0:BANK_COUNT-1];
     reg [(AXI_DATA_WIDTH/8)-1:0] weight_leaf_stage_strb_r [0:BANK_COUNT-1];
+    // Port 2 leaf stage.  Port 2 owns only row slots 2,3,6,7 (odd pair);
+    // its write wins over a same-cycle port 1 write to the same leaf.
+    reg [BANK_COUNT-1:0]        p2_leaf_stage_valid_r;
+    reg [2:0]                   p2_leaf_stage_row_slot_r [0:BANK_COUNT-1];
+    (* max_fanout = 8 *)
+    reg [WEIGHT_LOCAL_ADDR_WIDTH-1:0] p2_leaf_stage_addr_r [0:BANK_COUNT-1];
+    reg [AXI_DATA_WIDTH-1:0]    p2_leaf_stage_data_r [0:BANK_COUNT-1];
+    reg [(AXI_DATA_WIDTH/8)-1:0] p2_leaf_stage_strb_r [0:BANK_COUNT-1];
+    wire                        p2_map_valid;
+    wire [2:0]                  p2_map_row_slot;
+    wire [WEIGHT_LOCAL_ADDR_WIDTH-1:0] p2_map_addr;
+    wire                        p2_map_bank;
+    wire [AXI_DATA_WIDTH-1:0]   p2_map_data;
+    wire [(AXI_DATA_WIDTH/8)-1:0] p2_map_strb;
+    wire [BANK_COUNT-1:0]       p2_pipe_busy_bank;
     reg [AXI_DATA_WIDTH-1:0]    wr_pipe_data_r;
     reg [(AXI_DATA_WIDTH/8)-1:0] wr_pipe_strb_r;
 
@@ -312,6 +344,7 @@ module Matrix_Vector_Multiplication #(
     reg [7:0]  row_lane_valid_r;
     reg [15:0] read_beat_idx_r;
     reg [15:0] block_idx_r;
+    reg [15:0] raw_group_issue_limit_r;
     reg [15:0] issue_block_idx_r;
     reg [3:0]  raw_burst_blocks_r;
     reg [3:0]  raw_burst_retired_r;
@@ -487,6 +520,9 @@ module Matrix_Vector_Multiplication #(
         ((mm_wr_region == REGION_ACT) || (mm_wr_region == REGION_WEIGHT));
     wire pair_active_write_block = pair_compute_ownership &&
         ((mm_wr_region == REGION_ACT) || (mm_wr_region == REGION_WEIGHT));
+    // Port 2 only writes WEIGHT, so the same ownership rule drops it.
+    wire p2_active_write_reject = p2_wr_en && pair_compute_ownership;
+    wire p2_wr_accept = p2_wr_en && !pair_compute_ownership;
     wire [WEIGHT_DIV_STAGES-1:0] active_bank_weight_div_valid;
     genvar active_bank_div_stage;
     generate
@@ -510,7 +546,10 @@ module Matrix_Vector_Multiplication #(
         (weight_map_base_valid_r &&
          (weight_map_base_bank_r == active_bank_r)) ||
         (weight_map_valid_r && (weight_map_bank_r == active_bank_r)) ||
-        weight_leaf_stage_valid_r[active_bank_r];
+        weight_leaf_stage_valid_r[active_bank_r] ||
+        (p2_wr_en && (cfg_wr_bank == active_bank_r)) ||
+        p2_pipe_busy_bank[active_bank_r] ||
+        p2_leaf_stage_valid_r[active_bank_r];
 
     wire pmau_activation_ready;
     wire pmau_weight_ready;
@@ -617,6 +656,54 @@ module Matrix_Vector_Multiplication #(
     wire feed_slot_open = !feed_valid_r ||
                           (p2_read_fast_safe && pmau_input_fire);
     wire consume_read_x = read_valid_x_r && feed_slot_open;
+    // One enable copy per 128-bit PMAU data group.  The single shared
+    // enable drove 1153 flip-flop CE pins and was the worst setup path.
+    // keep stops synthesis from merging the copies back into one net.
+    (* keep = "true" *) wire pmau_load_act   = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w0    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w1    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w2    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w3    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w4    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w5    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w6    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    (* keep = "true" *) wire pmau_load_w7    = (state_r == S_RUN) && read_valid_x_r && feed_slot_open;
+    always @(posedge CLK) begin
+        if (!RST) act_pmau_data <= {ACT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_act) act_pmau_data <= act_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w0) weight_pmau_data <= weight_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_pair_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w1) weight_pair_pmau_data <= weight_pair_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_quad2_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w2) weight_quad2_pmau_data <= weight_quad2_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_quad3_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w3) weight_quad3_pmau_data <= weight_quad3_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_quad4_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w4) weight_quad4_pmau_data <= weight_quad4_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_quad5_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w5) weight_quad5_pmau_data <= weight_quad5_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_quad6_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w6) weight_quad6_pmau_data <= weight_quad6_compute_data;
+    end
+    always @(posedge CLK) begin
+        if (!RST) weight_quad7_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
+        else if (pmau_load_w7) weight_quad7_pmau_data <= weight_quad7_compute_data;
+    end
     wire read_x_slot_open = (!read_valid_x_r) || consume_read_x;
     wire shift_q_to_x = read_valid_q_r && read_x_slot_open;
     wire read_q_slot_open = (!read_valid_q_r) || shift_q_to_x;
@@ -639,8 +726,19 @@ module Matrix_Vector_Multiplication #(
     wire [2:0] issue_quad7_weight_row_slot = row_idx_r[2:0] + 3'd7;
     wire [15:0] raw_issue_block_idx =
         raw_burst_mode ? issue_block_idx_r : block_idx_r;
-    wire [15:0] raw_group_issue_limit =
-        {raw_issue_block_idx[14:0], 1'b0} + Q8_BLOCK_BEATS_16;
+    // raw_group_issue_limit_r always equals {block_idx_r,0} + 2.  It is
+    // updated at every block_idx_r assignment so the issue compare starts
+    // from a register instead of an adder (former 9-level setup path).
+    // In raw_burst_mode issue_read_limit uses raw_p2_issue_limit_r instead.
+    wire [15:0] raw_group_issue_limit = raw_group_issue_limit_r;
+`ifndef SYNTHESIS
+    always @(posedge CLK) begin
+        if (RST && (raw_group_issue_limit_r !==
+                    ({block_idx_r[14:0], 1'b0} + Q8_BLOCK_BEATS_16)))
+            $fatal(1, "[MVM] raw_group_issue_limit_r=%0d block_idx_r=%0d mismatch",
+                   raw_group_issue_limit_r, block_idx_r);
+    end
+`endif
     // Chốt giới hạn P2 khi vào cửa sổ mới; không thêm trạng thái hay chu kỳ.
     // One limit covers the <=RAW_BURST_MAX reservation plus its first lookahead
     // beat; the existing feed register owns that beat across result retirement.
@@ -872,6 +970,9 @@ module Matrix_Vector_Multiplication #(
     wire [15:0] wr_cfg_col_beats =
         (cfg_col_beats != 16'd0) ? cfg_col_beats : auto_col_beats;
 
+    wire mm_wr_index_compact =
+        (mm_wr_region == REGION_WEIGHT) && mm_wr_index[15];
+
     wire weight_div_input_valid =
         wr_pipe_en_r && (wr_pipe_region_r == REGION_WEIGHT) &&
         (wr_pipe_col_beats_r != 16'd0) &&
@@ -889,6 +990,7 @@ module Matrix_Vector_Multiplication #(
             weight_div_col_beats_r[0] <= 16'd0;
             weight_div_parity_r[0] <= 1'b0;
             weight_div_bank_r[0] <= 1'b0;
+            weight_div_compact_r[0] <= 1'b0;
             weight_div_data_r[0] <= {AXI_DATA_WIDTH{1'b0}};
             weight_div_strb_r[0] <= {(AXI_DATA_WIDTH/8){1'b0}};
         end else begin
@@ -901,6 +1003,7 @@ module Matrix_Vector_Multiplication #(
             weight_div_col_beats_r[0] <= wr_pipe_col_beats_r;
             weight_div_parity_r[0] <= wr_pipe_index_r[0];
             weight_div_bank_r[0] <= wr_pipe_bank_r;
+            weight_div_compact_r[0] <= wr_pipe_compact_r;
             weight_div_data_r[0] <= wr_pipe_data_r;
             weight_div_strb_r[0] <= wr_pipe_strb_r;
         end
@@ -927,6 +1030,7 @@ module Matrix_Vector_Multiplication #(
                     weight_div_col_beats_r[weight_div_stage_g] <= 16'd0;
                     weight_div_parity_r[weight_div_stage_g] <= 1'b0;
                     weight_div_bank_r[weight_div_stage_g] <= 1'b0;
+                    weight_div_compact_r[weight_div_stage_g] <= 1'b0;
                     weight_div_data_r[weight_div_stage_g] <= {AXI_DATA_WIDTH{1'b0}};
                     weight_div_strb_r[weight_div_stage_g] <=
                         {(AXI_DATA_WIDTH/8){1'b0}};
@@ -948,6 +1052,8 @@ module Matrix_Vector_Multiplication #(
                         weight_div_parity_r[weight_div_stage_g-1];
                     weight_div_bank_r[weight_div_stage_g] <=
                         weight_div_bank_r[weight_div_stage_g-1];
+                    weight_div_compact_r[weight_div_stage_g] <=
+                        weight_div_compact_r[weight_div_stage_g-1];
                     weight_div_data_r[weight_div_stage_g] <=
                         weight_div_data_r[weight_div_stage_g-1];
                     weight_div_strb_r[weight_div_stage_g] <=
@@ -966,6 +1072,7 @@ module Matrix_Vector_Multiplication #(
             weight_map_delta_col_beats_r <= 16'd0;
             weight_map_delta_parity_r <= 1'b0;
             weight_map_delta_bank_r <= 1'b0;
+            weight_map_delta_compact_r <= 1'b0;
             weight_map_delta_data_r <= {AXI_DATA_WIDTH{1'b0}};
             weight_map_delta_strb_r <= {(AXI_DATA_WIDTH/8){1'b0}};
         end else begin
@@ -980,6 +1087,7 @@ module Matrix_Vector_Multiplication #(
                     weight_div_col_beats_r[WEIGHT_DIV_STAGES-1];
                 weight_map_delta_parity_r <= weight_div_parity_r[WEIGHT_DIV_STAGES-1];
                 weight_map_delta_bank_r <= weight_div_bank_r[WEIGHT_DIV_STAGES-1];
+                weight_map_delta_compact_r <= weight_div_compact_r[WEIGHT_DIV_STAGES-1];
                 weight_map_delta_data_r <= weight_div_data_r[WEIGHT_DIV_STAGES-1];
                 weight_map_delta_strb_r <= weight_div_strb_r[WEIGHT_DIV_STAGES-1];
             end
@@ -994,15 +1102,21 @@ module Matrix_Vector_Multiplication #(
             weight_map_base_pair_mod4_r <= 2'd0;
             weight_map_base_parity_r <= 1'b0;
             weight_map_base_bank_r <= 1'b0;
+            weight_map_base_compact_r <= 1'b0;
             weight_map_base_data_r <= {AXI_DATA_WIDTH{1'b0}};
             weight_map_base_strb_r <= {(AXI_DATA_WIDTH/8){1'b0}};
         end else begin
             weight_map_base_valid_r <= weight_map_delta_valid_r;
             if (weight_map_delta_valid_r) begin
-                weight_map_base_r <=
-                    (weight_map_delta_r -
-                     (weight_map_delta_pair_r[1] ? {weight_map_delta_col_beats_r[12:0],1'b0} : 14'd0) -
-                     (weight_map_delta_pair_r[0] ? weight_map_delta_col_beats_r[13:0] : 14'd0)) >> 2;
+                // Full layout: local = (pair >> 2) * col_beats.
+                // Compact even layout (pair = 2q): local = (q >> 1) * col_beats.
+                weight_map_base_r <= weight_map_delta_compact_r ?
+                    ((weight_map_delta_r -
+                      (weight_map_delta_pair_r[0] ? weight_map_delta_col_beats_r[13:0] : 14'd0)) >> 1) :
+                    ((weight_map_delta_r -
+                      (weight_map_delta_pair_r[1] ? {weight_map_delta_col_beats_r[12:0],1'b0} : 14'd0) -
+                      (weight_map_delta_pair_r[0] ? weight_map_delta_col_beats_r[13:0] : 14'd0)) >> 2);
+                weight_map_base_compact_r <= weight_map_delta_compact_r;
                 weight_map_base_rem_r <= weight_map_delta_rem_r;
                 weight_map_base_pair_mod4_r <= weight_map_delta_pair_r[1:0];
                 weight_map_base_parity_r <= weight_map_delta_parity_r;
@@ -1024,14 +1138,65 @@ module Matrix_Vector_Multiplication #(
         end else begin
             weight_map_valid_r <= weight_map_base_valid_r;
             if (weight_map_base_valid_r) begin
-                weight_map_row_slot_r <= {weight_map_base_pair_mod4_r,
-                                          weight_map_base_parity_r};
+                // Compact even: slot = {q[0], 0, parity}.
+                weight_map_row_slot_r <= weight_map_base_compact_r ?
+                    {weight_map_base_pair_mod4_r[0], 1'b0, weight_map_base_parity_r} :
+                    {weight_map_base_pair_mod4_r, weight_map_base_parity_r};
                 weight_map_local_addr_r <= weight_map_base_r +
                                            weight_map_base_rem_r;
                 weight_map_bank_r <= weight_map_base_bank_r;
                 weight_map_data_r <= weight_map_base_data_r;
                 weight_map_strb_r <= weight_map_base_strb_r;
             end
+        end
+    end
+
+    GEMV_Weight_Port2_Map #(
+        .AXI_DATA_WIDTH   (AXI_DATA_WIDTH),
+        .MAX_COL_BEATS    (MAX_COL_BEATS),
+        .LOCAL_ADDR_WIDTH (WEIGHT_LOCAL_ADDR_WIDTH)
+    ) u_weight_p2_map (
+        .CLK          (CLK),
+        .RST          (RST),
+        .in_valid     (p2_wr_accept),
+        .in_index     (p2_wr_index),
+        .in_bank      (cfg_wr_bank),
+        .in_col_beats (wr_cfg_col_beats),
+        .in_data      (p2_wr_data),
+        .in_strb      (p2_wr_strb),
+        .out_valid    (p2_map_valid),
+        .out_slot     (p2_map_row_slot),
+        .out_addr     (p2_map_addr),
+        .out_bank     (p2_map_bank),
+        .out_data     (p2_map_data),
+        .out_strb     (p2_map_strb),
+        .busy_bank    (p2_pipe_busy_bank)
+    );
+
+    integer col_top_bank_i;
+    reg p2_collision_w;
+    always @* begin
+        p2_collision_w = 1'b0;
+        for (col_top_bank_i = 0; col_top_bank_i < BANK_COUNT; col_top_bank_i = col_top_bank_i + 1)
+            if (weight_leaf_stage_valid_r[col_top_bank_i] &&
+                p2_leaf_stage_valid_r[col_top_bank_i] &&
+                (weight_leaf_stage_row_slot_r[col_top_bank_i] ==
+                 p2_leaf_stage_row_slot_r[col_top_bank_i]))
+                p2_collision_w = 1'b1;
+    end
+
+    always @(posedge CLK) begin
+        if (!RST) begin
+            wr_p1_compact_accept <= 1'b0;
+            wr_p2_accept         <= 1'b0;
+            wr_p2_bank_reject    <= 1'b0;
+            wr_p2_collision      <= 1'b0;
+        end else begin
+            wr_p1_compact_accept <= mm_wr_en && !pair_active_write_block &&
+                                    mm_wr_index_compact;
+            wr_p2_accept         <= p2_wr_accept;
+            wr_p2_bank_reject    <= p2_active_write_reject;
+            wr_p2_collision      <= p2_collision_w;
         end
     end
 
@@ -1049,6 +1214,7 @@ module Matrix_Vector_Multiplication #(
             wr_pipe_index_r  <= 32'd0;
             wr_pipe_bank_r   <= 1'b0;
             wr_pipe_col_beats_r <= 16'd0;
+            wr_pipe_compact_r <= 1'b0;
             wr_pipe_data_r   <= {AXI_DATA_WIDTH{1'b0}};
             wr_pipe_strb_r   <= {(AXI_DATA_WIDTH/8){1'b0}};
             for (wr_top_bank_i = 0; wr_top_bank_i < BANK_COUNT; wr_top_bank_i = wr_top_bank_i + 1) begin
@@ -1057,6 +1223,13 @@ module Matrix_Vector_Multiplication #(
                 weight_leaf_stage_addr_r[wr_top_bank_i] <= {WEIGHT_LOCAL_ADDR_WIDTH{1'b0}};
                 weight_leaf_stage_data_r[wr_top_bank_i] <= {AXI_DATA_WIDTH{1'b0}};
                 weight_leaf_stage_strb_r[wr_top_bank_i] <= {(AXI_DATA_WIDTH/8){1'b0}};
+            end
+            for (wr_top_bank_i = 0; wr_top_bank_i < BANK_COUNT; wr_top_bank_i = wr_top_bank_i + 1) begin
+                p2_leaf_stage_valid_r[wr_top_bank_i] <= 1'b0;
+                p2_leaf_stage_row_slot_r[wr_top_bank_i] <= 3'd0;
+                p2_leaf_stage_addr_r[wr_top_bank_i] <= {WEIGHT_LOCAL_ADDR_WIDTH{1'b0}};
+                p2_leaf_stage_data_r[wr_top_bank_i] <= {AXI_DATA_WIDTH{1'b0}};
+                p2_leaf_stage_strb_r[wr_top_bank_i] <= {(AXI_DATA_WIDTH/8){1'b0}};
             end
             for (wr_ram_i = 0; wr_ram_i < WEIGHT_RAM_TOTAL; wr_ram_i = wr_ram_i + 1) begin
                 weight_wr_addr_leaf[wr_ram_i] <= {WEIGHT_LOCAL_ADDR_WIDTH{1'b0}};
@@ -1068,7 +1241,11 @@ module Matrix_Vector_Multiplication #(
             wr_pipe_en_r <= mm_wr_en && !pair_active_write_block;
             if (mm_wr_en && !pair_active_write_block) begin
                 wr_pipe_region_r <= mm_wr_region;
-                wr_pipe_index_r  <= mm_wr_index;
+                // WEIGHT index 32768..49151 is the compact EVEN window
+                // (offset 0x180000); feed its half index to the divider.
+                wr_pipe_index_r  <= mm_wr_index_compact ?
+                                    {18'd0, mm_wr_index[13:0]} : mm_wr_index;
+                wr_pipe_compact_r <= mm_wr_index_compact;
                 wr_pipe_bank_r   <= cfg_wr_bank;
                 wr_pipe_col_beats_r <= wr_cfg_col_beats;
                 wr_pipe_data_r   <= mm_wr_data;
@@ -1077,6 +1254,15 @@ module Matrix_Vector_Multiplication #(
 
             for (wr_top_bank_i = 0; wr_top_bank_i < BANK_COUNT; wr_top_bank_i = wr_top_bank_i + 1)
                 weight_leaf_stage_valid_r[wr_top_bank_i] <= 1'b0;
+            for (wr_top_bank_i = 0; wr_top_bank_i < BANK_COUNT; wr_top_bank_i = wr_top_bank_i + 1)
+                p2_leaf_stage_valid_r[wr_top_bank_i] <= 1'b0;
+            if (p2_map_valid) begin
+                p2_leaf_stage_valid_r[p2_map_bank] <= 1'b1;
+                p2_leaf_stage_row_slot_r[p2_map_bank] <= p2_map_row_slot;
+                p2_leaf_stage_addr_r[p2_map_bank] <= p2_map_addr;
+                p2_leaf_stage_data_r[p2_map_bank] <= p2_map_data;
+                p2_leaf_stage_strb_r[p2_map_bank] <= p2_map_strb;
+            end
             if (weight_map_valid_r) begin
                 weight_leaf_stage_valid_r[weight_map_bank_r] <= 1'b1;
                 weight_leaf_stage_row_slot_r[weight_map_bank_r] <= weight_map_row_slot_r;
@@ -1107,6 +1293,26 @@ module Matrix_Vector_Multiplication #(
                                              wr_bank_i*WEIGHT_ROW_SLOT_LEAVES +
                                              weight_leaf_stage_row_slot_r[wr_top_bank_i]]
                             <= weight_leaf_stage_strb_r[wr_top_bank_i][WEIGHT_BANK_BYTES*wr_bank_i +: WEIGHT_BANK_BYTES];
+                    end
+                    // Port 2 is written after port 1, so it wins on a
+                    // same-cycle write to the same leaf (counted as collision).
+                    if (p2_leaf_stage_valid_r[wr_top_bank_i]) begin
+                        weight_wr_addr_leaf[wr_top_bank_i*WEIGHT_RAM_COUNT +
+                                             wr_bank_i*WEIGHT_ROW_SLOT_LEAVES +
+                                             p2_leaf_stage_row_slot_r[wr_top_bank_i]]
+                            <= p2_leaf_stage_addr_r[wr_top_bank_i];
+                        weight_wr_en_leaf[wr_top_bank_i*WEIGHT_RAM_COUNT +
+                                           wr_bank_i*WEIGHT_ROW_SLOT_LEAVES +
+                                           p2_leaf_stage_row_slot_r[wr_top_bank_i]]
+                            <= 1'b1;
+                        weight_wr_data_leaf[wr_top_bank_i*WEIGHT_RAM_COUNT +
+                                             wr_bank_i*WEIGHT_ROW_SLOT_LEAVES +
+                                             p2_leaf_stage_row_slot_r[wr_top_bank_i]]
+                            <= p2_leaf_stage_data_r[wr_top_bank_i][WEIGHT_BANK_WIDTH*wr_bank_i +: WEIGHT_BANK_WIDTH];
+                        weight_wr_strb_leaf[wr_top_bank_i*WEIGHT_RAM_COUNT +
+                                             wr_bank_i*WEIGHT_ROW_SLOT_LEAVES +
+                                             p2_leaf_stage_row_slot_r[wr_top_bank_i]]
+                            <= p2_leaf_stage_strb_r[wr_top_bank_i][WEIGHT_BANK_BYTES*wr_bank_i +: WEIGHT_BANK_BYTES];
                     end
                 end
             end
@@ -1273,20 +1479,16 @@ module Matrix_Vector_Multiplication #(
             weight_quad6_compute_data[WEIGHT_BANK_WIDTH*mux_bank_i +: WEIGHT_BANK_WIDTH] =
                 weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(active_bank_r*WEIGHT_RAM_COUNT + mux_bank_i*WEIGHT_ROW_SLOT_LEAVES + read_quad6_row_slot_x_r) +: WEIGHT_BANK_WIDTH];
         end
-        case (active_bank_r)
-            1'b0: begin
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*0 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(0*WEIGHT_RAM_COUNT + 0*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[0]) +: WEIGHT_BANK_WIDTH];
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*1 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(0*WEIGHT_RAM_COUNT + 1*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[1]) +: WEIGHT_BANK_WIDTH];
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*2 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(0*WEIGHT_RAM_COUNT + 2*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[2]) +: WEIGHT_BANK_WIDTH];
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*3 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(0*WEIGHT_RAM_COUNT + 3*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[3]) +: WEIGHT_BANK_WIDTH];
-            end
-            default: begin
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*0 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(1*WEIGHT_RAM_COUNT + 0*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[4]) +: WEIGHT_BANK_WIDTH];
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*1 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(1*WEIGHT_RAM_COUNT + 1*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[5]) +: WEIGHT_BANK_WIDTH];
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*2 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(1*WEIGHT_RAM_COUNT + 2*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[6]) +: WEIGHT_BANK_WIDTH];
-                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*3 +: WEIGHT_BANK_WIDTH] = weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(1*WEIGHT_RAM_COUNT + 3*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[7]) +: WEIGHT_BANK_WIDTH];
-            end
-        endcase
+        // Lane 7 has one local row-slot register per weight bank; both top banks
+        // are indexed by constants so each register stays next to its own leaves.
+        for (mux_bank_i = 0; mux_bank_i < WEIGHT_BANKS; mux_bank_i = mux_bank_i + 1) begin
+            if (active_bank_r == 1'b0)
+                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*mux_bank_i +: WEIGHT_BANK_WIDTH] =
+                    weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(0*WEIGHT_RAM_COUNT + mux_bank_i*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[0*WEIGHT_BANKS + mux_bank_i]) +: WEIGHT_BANK_WIDTH];
+            else
+                weight_quad7_compute_data[WEIGHT_BANK_WIDTH*mux_bank_i +: WEIGHT_BANK_WIDTH] =
+                    weight_compute_data_leaf[WEIGHT_BANK_WIDTH*(1*WEIGHT_RAM_COUNT + mux_bank_i*WEIGHT_ROW_SLOT_LEAVES + read_quad7_row_slot_local_r[1*WEIGHT_BANKS + mux_bank_i]) +: WEIGHT_BANK_WIDTH];
+        end
     end
 
     assign result_cpu_rd_data =
@@ -1375,6 +1577,7 @@ module Matrix_Vector_Multiplication #(
             row_lane_valid_r    <= 8'b00000001;
             read_beat_idx_r     <= 16'd0;
             block_idx_r          <= 16'd0;
+            raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
             issue_block_idx_r    <= 16'd0;
             raw_burst_blocks_r   <= 4'd0;
             raw_burst_retired_r  <= 4'd0;
@@ -1508,13 +1711,6 @@ module Matrix_Vector_Multiplication #(
             for (fsm_ram_i = 0; fsm_ram_i < WEIGHT_RAM_TOTAL; fsm_ram_i = fsm_ram_i + 1) begin
                 weight_compute_en_leaf[fsm_ram_i]   <= 1'b0;
             end
-            act_pmau_data       <= {ACT_BEAT_WIDTH{1'b0}};
-            weight_pmau_data    <= {WEIGHT_BEAT_WIDTH{1'b0}};
-            weight_pair_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
-            weight_quad2_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
-            weight_quad3_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
-            weight_quad4_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}}; weight_quad5_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
-            weight_quad6_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}}; weight_quad7_pmau_data <= {WEIGHT_BEAT_WIDTH{1'b0}};
         end else begin
             compute_rd_en  <= 1'b0;
             result_accum_rd_en_r <= 1'b0;
@@ -1581,7 +1777,7 @@ module Matrix_Vector_Multiplication #(
                 done_r  <= 1'b0;
                 error_r <= 1'b0;
             end
-            if (pair_active_input_write_reject)
+            if (pair_active_input_write_reject || p2_active_write_reject)
                 error_r <= 1'b1;
 
             case (state_r)
@@ -1596,6 +1792,7 @@ module Matrix_Vector_Multiplication #(
                     read_beat_idx_r    <= 16'd0;
                     row_idx_r          <= 16'd0;
                     block_idx_r        <= 16'd0;
+                    raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
                     issue_block_idx_r  <= 16'd0;
                     raw_burst_blocks_r <= 4'd0;
                     raw_burst_retired_r <= 4'd0;
@@ -1662,15 +1859,8 @@ module Matrix_Vector_Multiplication #(
                         feed_valid_r <= 1'b1;
                         feed_last_r  <= read_last_x_r;
                         feed_group_last_r <= read_group_last_x_r;
-                        act_pmau_data    <= act_compute_data;
-                        weight_pmau_data <= weight_compute_data;
-                        weight_pair_pmau_data <= weight_pair_compute_data;
-                        weight_quad2_pmau_data <= weight_quad2_compute_data;
-                        weight_quad3_pmau_data <= weight_quad3_compute_data;
-                        weight_quad4_pmau_data <= weight_quad4_compute_data;
-                        weight_quad5_pmau_data <= weight_quad5_compute_data;
-                        weight_quad6_pmau_data <= weight_quad6_compute_data;
-                        weight_quad7_pmau_data <= weight_quad7_compute_data;
+                        // PMAU data registers load in the always blocks
+                        // below, one enable copy per 128-bit group.
                         read_valid_x_r <= 1'b0;
                     end
 
@@ -1790,6 +1980,7 @@ module Matrix_Vector_Multiplication #(
                             result_accum_emit_r <= result_wr_index_ok && result_requant_capture;
                             result_accum_final_row_r <= ((row_idx_r + 16'd1) >= active_rows_r);
                             block_idx_r <= 16'd0;
+                            raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
                             state_r <= result_wr_index_ok ? S_ACCUM_WAIT : S_ERROR;
                         end else if (result_wr_index_ok &&
                                      (!pair_lane1_valid || (pair_result_value_index < MAX_RESULT_VALUES_32)) &&
@@ -1876,6 +2067,7 @@ module Matrix_Vector_Multiplication #(
                         // with block N+1 and keep valid asserted continuously.
                         raw_burst_retired_r <= raw_burst_retired_r + 4'd1;
                         block_idx_r <= block_idx_r + 16'd1;
+                        raw_group_issue_limit_r <= raw_group_issue_limit_r + 16'd2;
                         for (fsm_bank_i = 0; fsm_bank_i < 8; fsm_bank_i = fsm_bank_i + 1)
                             raw_lane_result_index_r[fsm_bank_i] <=
                                 raw_lane_result_index_r[fsm_bank_i] + 32'd1;
@@ -1938,6 +2130,7 @@ module Matrix_Vector_Multiplication #(
                             if ((raw_burst_retired_r + 4'd1) < raw_burst_blocks_r) begin
                                 raw_burst_retired_r <= raw_burst_retired_r + 4'd1;
                                 block_idx_r         <= block_idx_r + 16'd1;
+                                raw_group_issue_limit_r <= raw_group_issue_limit_r + 16'd2;
                                 for (fsm_bank_i = 0; fsm_bank_i < 8; fsm_bank_i = fsm_bank_i + 1)
                                     raw_lane_result_index_r[fsm_bank_i] <= raw_lane_result_index_r[fsm_bank_i] + 32'd1;
                                 state_r             <= S_WAIT_RESULT;
@@ -1947,6 +2140,7 @@ module Matrix_Vector_Multiplication #(
                                 if ((issue_block_idx_r + 16'd1) < group_blocks_r) begin
                                     issue_block_idx_r <= issue_block_idx_r + 16'd1;
                                     block_idx_r       <= block_idx_r + 16'd1;
+                                    raw_group_issue_limit_r <= raw_group_issue_limit_r + 16'd2;
                                     raw_p2_issue_limit_r <=
                                         raw_p2_limit_for_block(block_idx_r + 16'd1, group_blocks_r);
                                     for (fsm_bank_i = 0; fsm_bank_i < 8; fsm_bank_i = fsm_bank_i + 1)
@@ -1955,6 +2149,7 @@ module Matrix_Vector_Multiplication #(
                                 end else begin
                                     issue_block_idx_r <= 16'd0;
                                     block_idx_r       <= 16'd0;
+                                    raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
                                     if ((row_idx_r + (pair_mode_r ? 16'd8 : 16'd1)) >= active_rows_r) begin
                                         state_r <= S_DRAIN_RESULT;
                                     end else begin
@@ -1977,11 +2172,13 @@ module Matrix_Vector_Multiplication #(
                         end else begin
                             if ((block_idx_r + 16'd1) < group_blocks_r) begin
                                 block_idx_r <= block_idx_r + 16'd1;
+                                raw_group_issue_limit_r <= raw_group_issue_limit_r + 16'd2;
                                 for (fsm_bank_i = 0; fsm_bank_i < 8; fsm_bank_i = fsm_bank_i + 1)
                                     raw_lane_result_index_r[fsm_bank_i] <= raw_lane_result_index_r[fsm_bank_i] + 32'd1;
                                 state_r <= S_RUN;
                             end else begin
                                 block_idx_r <= 16'd0;
+                                raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
                                 if ((row_idx_r + (pair_mode_r ? 16'd8 : 16'd1)) >= active_rows_r) begin
                                     state_r <= S_DRAIN_RESULT;
                                 end else begin
@@ -2097,6 +2294,7 @@ module Matrix_Vector_Multiplication #(
                         read_beat_idx_r     <= 16'd0;
                         read_req_valid_r    <= 1'b0;
                         block_idx_r         <= 16'd0;
+                        raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
                         issue_block_idx_r   <= 16'd0;
                     raw_burst_blocks_r  <= 4'd0;
                     raw_burst_retired_r <= 4'd0;
@@ -2129,6 +2327,7 @@ module Matrix_Vector_Multiplication #(
                         read_beat_idx_r    <= 16'd0;
                         read_req_valid_r   <= 1'b0;
                         block_idx_r        <= 16'd0;
+                        raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
                         issue_block_idx_r  <= 16'd0;
                     raw_burst_blocks_r <= 4'd0;
                     raw_burst_retired_r <= 4'd0;
@@ -2145,4 +2344,240 @@ module Matrix_Vector_Multiplication #(
         end
     end
 
+endmodule
+
+// ---------------------------------------------------------------------------
+// GEMV_Weight_Port2_Map
+// Address map for the port 2 (s01_axi) compact ODD weight stream.
+// Word index i in the port 2 window carries global row pair 2q+1:
+//   q = (i >> 1) / col_beats, beat = (i >> 1) % col_beats, parity = i[0]
+//   leaf row slot = {q[0], 1'b1, parity}
+//   leaf address  = (q >> 1) * col_beats + beat
+// Latency from in_valid to out_valid equals the port 1 path from wr_pipe
+// to weight_map_valid_r: 1 input stage + 14 divider stages + delta + base +
+// map.  busy_bank[b] is high while any stage holds a write for top bank b.
+// ---------------------------------------------------------------------------
+module GEMV_Weight_Port2_Map #(
+    parameter integer AXI_DATA_WIDTH   = 128,
+    parameter integer MAX_COL_BEATS    = 128,
+    parameter integer LOCAL_ADDR_WIDTH = 12
+) (
+    input  wire                          CLK,
+    input  wire                          RST,
+    input  wire                          in_valid,
+    input  wire [13:0]                   in_index,
+    input  wire                          in_bank,
+    input  wire [15:0]                   in_col_beats,
+    input  wire [AXI_DATA_WIDTH-1:0]     in_data,
+    input  wire [(AXI_DATA_WIDTH/8)-1:0] in_strb,
+    output reg                           out_valid,
+    output reg  [2:0]                    out_slot,
+    output reg  [LOCAL_ADDR_WIDTH-1:0]   out_addr,
+    output reg                           out_bank,
+    output wire [AXI_DATA_WIDTH-1:0]     out_data,
+    output wire [(AXI_DATA_WIDTH/8)-1:0] out_strb,
+    output wire [1:0]                    busy_bank
+);
+    localparam integer DIV_STAGES = 14;
+    // Data and strobe ride beside the address stages: input, 14 divider
+    // stages, delta, base and map = 18 registers.
+    localparam integer DATA_DELAY = DIV_STAGES + 4;
+    localparam [15:0] MAX_COL_BEATS_16 = MAX_COL_BEATS;
+    localparam integer STRB_WIDTH = AXI_DATA_WIDTH / 8;
+
+    // Input stage.
+    reg        in_valid_r;
+    reg [13:0] in_index_r;
+    reg        in_bank_r;
+    reg [15:0] in_col_beats_r;
+
+    always @(posedge CLK) begin
+        if (!RST) begin
+            in_valid_r     <= 1'b0;
+            in_index_r     <= 14'd0;
+            in_bank_r      <= 1'b0;
+            in_col_beats_r <= 16'd0;
+        end else begin
+            in_valid_r <= in_valid;
+            if (in_valid) begin
+                in_index_r     <= in_index;
+                in_bank_r      <= in_bank;
+                in_col_beats_r <= in_col_beats;
+            end
+        end
+    end
+
+    // Data/strobe delay line, no reset (only qualified by out_valid).
+    reg [AXI_DATA_WIDTH-1:0] data_sr [0:DATA_DELAY-1];
+    reg [STRB_WIDTH-1:0]     strb_sr [0:DATA_DELAY-1];
+    integer sr_i;
+    always @(posedge CLK) begin
+        data_sr[0] <= in_data;
+        strb_sr[0] <= in_strb;
+        for (sr_i = 1; sr_i < DATA_DELAY; sr_i = sr_i + 1) begin
+            data_sr[sr_i] <= data_sr[sr_i-1];
+            strb_sr[sr_i] <= strb_sr[sr_i-1];
+        end
+    end
+    assign out_data = data_sr[DATA_DELAY-1];
+    assign out_strb = strb_sr[DATA_DELAY-1];
+
+    // Divider: quotient of q_in = {1'b0, index[13:1]} by col_beats.
+    reg        div_valid_r     [0:DIV_STAGES-1];
+    reg [7:0]  div_rem_r       [0:DIV_STAGES-1];
+    reg [13:0] div_pair_r      [0:DIV_STAGES-1];
+    reg [13:0] div_q_r         [0:DIV_STAGES-1];
+    reg [15:0] div_col_beats_r [0:DIV_STAGES-1];
+    reg        div_parity_r    [0:DIV_STAGES-1];
+    reg        div_bank_r      [0:DIV_STAGES-1];
+
+    wire div_input_valid = in_valid_r && (in_col_beats_r != 16'd0) &&
+                           (in_col_beats_r <= MAX_COL_BEATS_16);
+    // Stage 0 handles quotient bit 13; the dividend's bit 13 is always 0.
+    wire [7:0] div_s0_trial = 8'd0;
+    wire div_s0_ge = (div_s0_trial >= in_col_beats_r[7:0]);
+
+    always @(posedge CLK) begin
+        if (!RST) begin
+            div_valid_r[0]     <= 1'b0;
+            div_rem_r[0]       <= 8'd0;
+            div_pair_r[0]      <= 14'd0;
+            div_q_r[0]         <= 14'd0;
+            div_col_beats_r[0] <= 16'd0;
+            div_parity_r[0]    <= 1'b0;
+            div_bank_r[0]      <= 1'b0;
+        end else begin
+            div_valid_r[0]     <= div_input_valid;
+            div_rem_r[0]       <= div_s0_ge ? (div_s0_trial - in_col_beats_r[7:0]) :
+                                              div_s0_trial;
+            div_pair_r[0]      <= div_s0_ge ? 14'h2000 : 14'd0;
+            div_q_r[0]         <= {1'b0, in_index_r[13:1]};
+            div_col_beats_r[0] <= in_col_beats_r;
+            div_parity_r[0]    <= in_index_r[0];
+            div_bank_r[0]      <= in_bank_r;
+        end
+    end
+
+    genvar div_g;
+    generate
+        for (div_g = 1; div_g < DIV_STAGES; div_g = div_g + 1) begin : GEN_P2_DIV
+            localparam integer Q_BIT = DIV_STAGES - 1 - div_g;
+            localparam [13:0] QUOT_BIT = (14'd1 << Q_BIT);
+            wire [7:0] trial = {div_rem_r[div_g-1][6:0], div_q_r[div_g-1][Q_BIT]};
+            wire ge = (trial >= div_col_beats_r[div_g-1][7:0]);
+            always @(posedge CLK) begin
+                if (!RST) begin
+                    div_valid_r[div_g]     <= 1'b0;
+                    div_rem_r[div_g]       <= 8'd0;
+                    div_pair_r[div_g]      <= 14'd0;
+                    div_q_r[div_g]         <= 14'd0;
+                    div_col_beats_r[div_g] <= 16'd0;
+                    div_parity_r[div_g]    <= 1'b0;
+                    div_bank_r[div_g]      <= 1'b0;
+                end else begin
+                    div_valid_r[div_g]     <= div_valid_r[div_g-1];
+                    div_rem_r[div_g]       <= ge ? (trial - div_col_beats_r[div_g-1][7:0]) : trial;
+                    div_pair_r[div_g]      <= ge ? (div_pair_r[div_g-1] | QUOT_BIT) :
+                                                   div_pair_r[div_g-1];
+                    div_q_r[div_g]         <= div_q_r[div_g-1];
+                    div_col_beats_r[div_g] <= div_col_beats_r[div_g-1];
+                    div_parity_r[div_g]    <= div_parity_r[div_g-1];
+                    div_bank_r[div_g]      <= div_bank_r[div_g-1];
+                end
+            end
+        end
+    endgenerate
+
+    // delta = q_in - rem = pair * col_beats.
+    reg        delta_valid_r;
+    reg [13:0] delta_r;
+    reg [13:0] delta_pair_r;
+    reg [7:0]  delta_rem_r;
+    reg [15:0] delta_col_beats_r;
+    reg        delta_parity_r;
+    reg        delta_bank_r;
+    always @(posedge CLK) begin
+        if (!RST) begin
+            delta_valid_r     <= 1'b0;
+            delta_r           <= 14'd0;
+            delta_pair_r      <= 14'd0;
+            delta_rem_r       <= 8'd0;
+            delta_col_beats_r <= 16'd0;
+            delta_parity_r    <= 1'b0;
+            delta_bank_r      <= 1'b0;
+        end else begin
+            delta_valid_r <= div_valid_r[DIV_STAGES-1];
+            if (div_valid_r[DIV_STAGES-1]) begin
+                delta_r           <= div_q_r[DIV_STAGES-1] - div_rem_r[DIV_STAGES-1];
+                delta_pair_r      <= div_pair_r[DIV_STAGES-1];
+                delta_rem_r       <= div_rem_r[DIV_STAGES-1];
+                delta_col_beats_r <= div_col_beats_r[DIV_STAGES-1];
+                delta_parity_r    <= div_parity_r[DIV_STAGES-1];
+                delta_bank_r      <= div_bank_r[DIV_STAGES-1];
+            end
+        end
+    end
+
+    // base = (pair >> 1) * col_beats.
+    reg                        base_valid_r;
+    reg [LOCAL_ADDR_WIDTH-1:0] base_r;
+    reg [7:0]                  base_rem_r;
+    reg                        base_pair0_r;
+    reg                        base_parity_r;
+    reg                        base_bank_r;
+    always @(posedge CLK) begin
+        if (!RST) begin
+            base_valid_r  <= 1'b0;
+            base_r        <= {LOCAL_ADDR_WIDTH{1'b0}};
+            base_rem_r    <= 8'd0;
+            base_pair0_r  <= 1'b0;
+            base_parity_r <= 1'b0;
+            base_bank_r   <= 1'b0;
+        end else begin
+            base_valid_r <= delta_valid_r;
+            if (delta_valid_r) begin
+                base_r <= (delta_r -
+                           (delta_pair_r[0] ? delta_col_beats_r[13:0] : 14'd0)) >> 1;
+                base_rem_r    <= delta_rem_r;
+                base_pair0_r  <= delta_pair_r[0];
+                base_parity_r <= delta_parity_r;
+                base_bank_r   <= delta_bank_r;
+            end
+        end
+    end
+
+    always @(posedge CLK) begin
+        if (!RST) begin
+            out_valid <= 1'b0;
+            out_slot  <= 3'd0;
+            out_addr  <= {LOCAL_ADDR_WIDTH{1'b0}};
+            out_bank  <= 1'b0;
+        end else begin
+            out_valid <= base_valid_r;
+            if (base_valid_r) begin
+                out_slot <= {base_pair0_r, 1'b1, base_parity_r};
+                out_addr <= base_r + base_rem_r;
+                out_bank <= base_bank_r;
+            end
+        end
+    end
+
+    // Per top bank busy over every stage that still holds a write.
+    reg [1:0] busy_r;
+    integer busy_i;
+    always @* begin
+        busy_r = 2'b00;
+        if (in_valid_r)
+            busy_r[in_bank_r] = 1'b1;
+        for (busy_i = 0; busy_i < DIV_STAGES; busy_i = busy_i + 1)
+            if (div_valid_r[busy_i])
+                busy_r[div_bank_r[busy_i]] = 1'b1;
+        if (delta_valid_r)
+            busy_r[delta_bank_r] = 1'b1;
+        if (base_valid_r)
+            busy_r[base_bank_r] = 1'b1;
+        if (out_valid)
+            busy_r[out_bank] = 1'b1;
+    end
+    assign busy_bank = busy_r;
 endmodule

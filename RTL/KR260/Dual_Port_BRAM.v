@@ -15,7 +15,9 @@
  *   behavior and allows GEMV to update a single INT32 result lane inside a
  *   128-bit result word.
  * - The URAM branch is for weight storage.  It uses XPM UltraRAM as simple
- *   dual-port memory: Port A writes full 32-bit weight lanes from AXI, and
+ *   dual-port memory: Port A writes whole 32-bit words from AXI (a word
+ *   is written only when its four strobes are all set; DWIDTH must be a
+ *   multiple of 32), and
  *   Port B is the compute read port.  This matches the real access pattern and
  *   prevents paired GEMV reads from inferring a true-dual-port UltraRAM.
  * - Reads are synchronous.
@@ -63,7 +65,12 @@ module Dual_Port_BRAM #(
             // Weight leaves have exactly one writer (A) and one reader (B).
             // P2 selects separate row-parity leaves for the primary and
             // companion rows, so it never needs a second read port on a leaf.
-            wire uram_wea = ena && (&wea);
+            // Write granularity is one 32-bit word, independent of DWIDTH.
+            wire [BYTE_COUNT-1:0] uram_wea;
+            genvar uram_word_g;
+            for (uram_word_g = 0; uram_word_g < DWIDTH/32; uram_word_g = uram_word_g + 1) begin : GEN_URAM_WORD_WE
+                assign uram_wea[4*uram_word_g +: 4] = {4{ena && (&wea[4*uram_word_g +: 4])}};
+            end
 
             xpm_memory_sdpram #(
                 .MEMORY_SIZE        (DEPTH * DWIDTH),
@@ -82,7 +89,7 @@ module Dual_Port_BRAM #(
                 .SIM_ASSERT_CHK          (0),
                 .WRITE_PROTECT           (0),
                 .WRITE_DATA_WIDTH_A (DWIDTH),
-                .BYTE_WRITE_WIDTH_A (DWIDTH),
+                .BYTE_WRITE_WIDTH_A (8),
                 .ADDR_WIDTH_A       (AWIDTH),
                 .ADDR_WIDTH_B       (AWIDTH),
                 .RST_MODE_A         ("SYNC"),

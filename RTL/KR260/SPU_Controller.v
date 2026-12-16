@@ -133,6 +133,10 @@ module SPU_Controller #(
     reg [31:0] len_r;
     reg [31:0] word_idx_r;
     reg [31:0] word_count_r;
+    // Registered end-of-loop compares.  word_idx_r, len_r and word_count_r are
+    // stable for at least two clocks before any state consumes these flags.
+    reg last_len_index_r;
+    reg last_vec_word_r;
     reg [31:0] block_idx_r;
     reg [31:0] block_count_r;
     reg [31:0] scale_out_count_r;
@@ -376,6 +380,24 @@ module SPU_Controller #(
         end
     endfunction
 
+    // Wide data clears run in S_DECODE, one clock after start.  No state reads
+    // these registers before S_DECODE, and start no longer drives their enables.
+    task clear_command_data;
+        begin
+            quant_values_r <= {16*Q8_BLOCK_VALUES{1'b0}};
+            scale_entry_word_r <= {AXI_DATA_WIDTH{1'b0}};
+            vec_input_word_r <= {AXI_DATA_WIDTH{1'b0}};
+            vec_param_word_r <= {AXI_DATA_WIDTH{1'b0}};
+            vec_result_word_r <= {AXI_DATA_WIDTH{1'b0}};
+            vec_lane_mask_r <= 8'd0;
+            rms_sumsq_total_r <= 64'd0;
+            rms_inv_q15_r <= 32'd0;
+            softmax_max_q8_r <= -16'sd32768;
+            softmax_sum_r <= 64'd0;
+            softmax_op_r <= 2'd0;
+        end
+    endtask
+
     task restart_command;
         begin
             done           <= 1'b0;
@@ -391,17 +413,6 @@ module SPU_Controller #(
             q_word_idx_r   <= 2'd0;
             q_capture_word_en_r <= {Q8_INPUT_WORDS{1'b0}};
             q_capture_block_idx_r <= 32'd0;
-            quant_values_r <= {16*Q8_BLOCK_VALUES{1'b0}};
-            scale_entry_word_r <= {AXI_DATA_WIDTH{1'b0}};
-            vec_input_word_r <= {AXI_DATA_WIDTH{1'b0}};
-            vec_param_word_r <= {AXI_DATA_WIDTH{1'b0}};
-            vec_result_word_r <= {AXI_DATA_WIDTH{1'b0}};
-            vec_lane_mask_r <= 8'd0;
-            rms_sumsq_total_r <= 64'd0;
-            rms_inv_q15_r <= 32'd0;
-            softmax_max_q8_r <= -16'sd32768;
-            softmax_sum_r <= 64'd0;
-            softmax_op_r <= 2'd0;
             state_r <= S_DECODE;
             busy_r <= 1'b1;
         end
@@ -418,6 +429,8 @@ module SPU_Controller #(
             error_code     <= ERR_NONE;
             word_idx_r     <= 32'd0;
             word_count_r   <= 32'd0;
+            last_len_index_r <= 1'b0;
+            last_vec_word_r <= 1'b0;
             block_idx_r    <= 32'd0;
             block_count_r  <= 32'd0;
             scale_out_count_r <= 32'd0;
@@ -445,6 +458,8 @@ module SPU_Controller #(
             mem_wdata      <= {AXI_DATA_WIDTH{1'b0}};
             mem_wstrb      <= {(AXI_DATA_WIDTH/8){1'b0}};
         end else begin
+            last_len_index_r <= (word_idx_r + 32'd1 >= len_r);
+            last_vec_word_r <= (word_idx_r + 32'd1 >= word_count_r);
             mem_en    <= 1'b0;
             mem_we    <= 1'b0;
             mem_wstrb <= {(AXI_DATA_WIDTH/8){1'b0}};
@@ -477,6 +492,7 @@ module SPU_Controller #(
                 end
 
                 S_DECODE: begin
+                    clear_command_data();
                     if (mode_r == SPU_MODE_COPY) begin
                         if (len_r == 32'd0) begin
                             error <= 1'b1;
@@ -587,7 +603,7 @@ module SPU_Controller #(
                     mem_index  <= word_idx_r;
                     mem_wdata  <= mem_rdata;
                     mem_wstrb  <= {(AXI_DATA_WIDTH/8){1'b1}};
-                    if (word_idx_r + 32'd1 >= len_r) begin
+                    if (last_len_index_r) begin
                         done    <= 1'b1;
                         state_r <= S_DONE;
                         busy_r <= 1'b0;
@@ -722,7 +738,7 @@ module SPU_Controller #(
                             scale_out_row_r <= scale_accum_out_row_id;
                             scale_out_accum_r <= scale_accum_out_accum_q16;
                             state_r <= S_SA_WRITE_OUT;
-                        end else if (word_idx_r + 32'd1 >= len_r) begin
+                        end else if (last_len_index_r) begin
                             state_r <= S_SA_WRITE_STATUS;
                         end else begin
                             word_idx_r <= word_idx_r + 32'd1;
@@ -741,7 +757,7 @@ module SPU_Controller #(
                     mem_wdata[79:16]  <= scale_out_accum_r;
                     mem_wstrb         <= 16'h03ff;
                     scale_out_count_r <= scale_out_count_r + 32'd1;
-                    if (word_idx_r + 32'd1 >= len_r) begin
+                    if (last_len_index_r) begin
                         state_r <= S_SA_WRITE_STATUS;
                     end else begin
                         word_idx_r <= word_idx_r + 32'd1;
@@ -815,7 +831,7 @@ module SPU_Controller #(
                     mem_index  <= word_idx_r;
                     mem_wdata  <= vec_result_word_r;
                     mem_wstrb  <= {(AXI_DATA_WIDTH/8){1'b1}};
-                    if (word_idx_r + 32'd1 >= word_count_r) begin
+                    if (last_vec_word_r) begin
                         done <= 1'b1;
                         state_r <= S_DONE;
                         busy_r <= 1'b0;
@@ -851,7 +867,7 @@ module SPU_Controller #(
                 S_RMS_SUM_WAIT_OP: begin
                     if (rms_done) begin
                         rms_sumsq_total_r <= rms_sumsq_total_r + rms_word_sumsq_q16;
-                        if (word_idx_r + 32'd1 >= word_count_r) begin
+                        if (last_vec_word_r) begin
                             state_r <= S_RMS_INV_START;
                         end else begin
                             word_idx_r <= word_idx_r + 32'd1;
@@ -907,7 +923,7 @@ module SPU_Controller #(
                     if (softmax_done) begin
                         if (softmax_word_max_q8 > softmax_max_q8_r)
                             softmax_max_q8_r <= softmax_word_max_q8;
-                        if (word_idx_r + 32'd1 >= word_count_r) begin
+                        if (last_vec_word_r) begin
                             word_idx_r <= 32'd0;
                             softmax_sum_r <= 64'd0;
                             state_r <= S_SOFT_SCORE_READ;
@@ -956,7 +972,7 @@ module SPU_Controller #(
                     mem_index  <= word_idx_r;
                     mem_wdata  <= vec_result_word_r;
                     mem_wstrb  <= {(AXI_DATA_WIDTH/8){1'b1}};
-                    if (word_idx_r + 32'd1 >= word_count_r) begin
+                    if (last_vec_word_r) begin
                         word_idx_r <= 32'd0;
                         state_r <= S_SOFT_NORM_READ;
                     end else begin
@@ -1002,7 +1018,7 @@ module SPU_Controller #(
                     mem_index  <= word_idx_r;
                     mem_wdata  <= vec_result_word_r;
                     mem_wstrb  <= {(AXI_DATA_WIDTH/8){1'b1}};
-                    if (word_idx_r + 32'd1 >= word_count_r) begin
+                    if (last_vec_word_r) begin
                         done <= 1'b1;
                         state_r <= S_DONE;
                         busy_r <= 1'b0;

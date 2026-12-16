@@ -421,6 +421,21 @@ module SPU_Top #(
         .stream_status(b8_status), .stream_fifo_high_water(b8_high_water), .stream_raw_stall_cycles(b8_stall_cycles), .stream_entry_done_count(b8_entry_done_count),
         .stream_final_write_count(b8_final_write_count), .stream_p3_reject_count(b8_p3_reject_count), .stream_p3_status(b8_p3_status));
 
+    // Register 0x218 in bundle8 mode: rejected stream lanes plus MMIO writes
+    // refused by SPU_Local_Memory, so the host sees a lost scale load.
+    reg [31:0] mm_wr_reject_count_r;
+    reg [31:0] b8_reject_total_r;
+    always @(posedge clk) begin
+        if (!resetn || spu_soft_reset) begin
+            mm_wr_reject_count_r <= 32'd0;
+            b8_reject_total_r    <= 32'd0;
+        end else begin
+            if (mm_wr_rejected)
+                mm_wr_reject_count_r <= mm_wr_reject_count_r + 32'd1;
+            b8_reject_total_r <= b8_p3_reject_count + mm_wr_reject_count_r;
+        end
+    end
+
     assign vpu_raw_ready = bundle8_active ? bundle8_ready : legacy_vpu_raw_ready;
     wire effective_stream_lock_valid = bundle8_active ? b8_lock_valid : stream_p3_bank_lock_valid_r;
     wire effective_stream_lock_bank = bundle8_active ? b8_lock_bank : stream_p3_bank_lock_r;
@@ -452,10 +467,12 @@ module SPU_Top #(
     // bit 8  : VPU raw-result stream accumulator connected
     // bit 9  : VPU stream uses SPU_PARAM scale table and writes SPU_OUT rows
     // bits 31:16 expose implemented words per SPU memory window.
+    // bit 12 : SPU_PARAM is split into two independent banks; the inactive P3
+    //          bank may be loaded while the stream reads the active one
     // bit 11 is P3 dense split-scale support.  Arithmetic capabilities for
     // SiLU/RMSNorm/RoPE/Softmax deliberately remain clear until graph routing
     // has its own end-to-end numerical contract.
-    assign spu_caps = {WORD_DEPTH_16, 4'd0, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1,
+    assign spu_caps = {WORD_DEPTH_16, 3'd0, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1,
                        softmax_supported, rope_supported, rmsnorm_supported,
                        silu_supported, 1'b1, 1'b1};
 
@@ -474,7 +491,7 @@ module SPU_Top #(
     assign vpu_stream_raw_stall_cycles = bundle8_active ? b8_stall_cycles : vpu_stream_raw_stall_cycles_r;
     assign vpu_stream_entry_done_count = bundle8_active ? b8_entry_done_count : vpu_stream_entry_done_count_r;
     assign vpu_stream_final_write_count = bundle8_active ? b8_final_write_count : vpu_stream_final_write_count_r;
-    assign vpu_stream_p3_reject_count = bundle8_active ? b8_p3_reject_count : vpu_stream_p3_reject_count_r;
+    assign vpu_stream_p3_reject_count = bundle8_active ? b8_reject_total_r : vpu_stream_p3_reject_count_r;
     // bit 0: dequeue FSM idle, bit 1: FIFO empty, bit 2: scale accumulator
     // idle, bit 3: no SPU_OUT write in this cycle, bit 4: all of the above.
     // The host requires bit 4 before it may reuse SPU_PARAM/SPU_OUT.

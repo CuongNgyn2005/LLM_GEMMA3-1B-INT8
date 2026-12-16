@@ -63,7 +63,15 @@ module AXI4_Mapping #(
     output wire                                  map_rd_ready,
     output reg  [AXI_DATA_WIDTH-1:0]             map_rd_data,
     output reg                                   map_rd_valid,
-    output reg                                   map_rd_error
+    output reg                                   map_rd_error,
+
+    // Port 2 (s01_axi) compact ODD weight beats, already window-checked.
+    input  wire                                  p2_wr_en,
+    input  wire [13:0]                           p2_wr_index,
+    input  wire [AXI_DATA_WIDTH-1:0]             p2_wr_data,
+    input  wire [(AXI_DATA_WIDTH/8)-1:0]         p2_wr_strb,
+    // One-cycle pulse per port 2 beat outside the port 2 WEIGHT window.
+    input  wire                                  p2_window_reject
 );
 
     function integer clog2;
@@ -374,6 +382,22 @@ module AXI4_Mapping #(
     wire [31:0] spu_stream_p3_reject_count;
     wire [31:0] spu_stream_p3_status;
 
+    // Dual weight port counters (32-bit, wrap, cleared only by reset).
+    // 0x220 port 1 compact EVEN beats accepted
+    // 0x224 port 2 beats accepted
+    // 0x228 port 2 beats rejected (active bank during compute, or outside
+    //       the port 2 window)
+    // 0x22C same-cycle port 1/port 2 writes to one weight leaf
+    localparam [31:0] SPU_CAP_DUAL_WEIGHT_PORT = 32'h0000_2000;
+    reg [31:0] dual_p1_even_count_r;
+    reg [31:0] dual_p2_accept_count_r;
+    reg [31:0] dual_p2_reject_count_r;
+    reg [31:0] dual_collision_count_r;
+    wire core_wr_p1_compact_accept;
+    wire core_wr_p2_accept;
+    wire core_wr_p2_bank_reject;
+    wire core_wr_p2_collision;
+
     // P2/x8 completion is architectural only after the SPU has consumed every
     // accepted raw bundle and completed its final SPU_OUT write.  Latch whether
     // the active GEMV command owns the P2 stream so later configuration writes
@@ -431,7 +455,7 @@ module AXI4_Mapping #(
                 16'h00D0: reg_read_word32 = cfg_spu_len_reg;
                 16'h00E0: reg_read_word32 = cfg_spu_aux0_reg;
                 16'h00E4: reg_read_word32 = cfg_spu_aux1_reg;
-                16'h00F0: reg_read_word32 = spu_caps;
+                16'h00F0: reg_read_word32 = spu_caps | SPU_CAP_DUAL_WEIGHT_PORT;
                 16'h00F4: reg_read_word32 = STREAM_PROTOCOL_VERSION;
                 16'h00F8: reg_read_word32 = BITSTREAM_ID;
                 16'h00FC: reg_read_word32 = P2_STREAM_ABI_SIGNATURE;
@@ -476,6 +500,10 @@ module AXI4_Mapping #(
                 16'h0214: reg_read_word32 = spu_stream_final_write_count;
                 16'h0218: reg_read_word32 = spu_stream_p3_reject_count;
                 16'h021C: reg_read_word32 = spu_stream_p3_status;
+                16'h0220: reg_read_word32 = dual_p1_even_count_r;
+                16'h0224: reg_read_word32 = dual_p2_accept_count_r;
+                16'h0228: reg_read_word32 = dual_p2_reject_count_r;
+                16'h022C: reg_read_word32 = dual_collision_count_r;
                 default: reg_read_word32 = 32'd0;
             endcase
         end
@@ -526,9 +554,12 @@ module AXI4_Mapping #(
         wr_decode_en && is_reg_addr(wr_decode_addr) &&
         (wr_decode_addr[15:0] == 16'h00A0) &&
         wr_strb4[0] && wr_data32[2];
+    // Port 1 WEIGHT 0x180000-0x1BFFFF is the compact EVEN window.  It is
+    // accepted for writes only; reads keep the legacy range check.
+    wire weight_compact_wr_addr = (wr_decode_addr[31:18] == 14'd6);
     wire core_wr_hit =
         wr_decode_en && is_vpu_mem_addr(wr_decode_addr) &&
-        mem_index_in_range(wr_decode_addr);
+        (mem_index_in_range(wr_decode_addr) || weight_compact_wr_addr);
     wire spu_wr_hit =
         wr_decode_en && is_spu_mem_addr(wr_decode_addr) &&
         spu_mem_index_in_range(wr_decode_addr);
@@ -881,6 +912,14 @@ module AXI4_Mapping #(
         .mm_wr_index       (core_wr_index_r),
         .mm_wr_data        (core_wr_data_r),
         .mm_wr_strb        (core_wr_strb_r),
+        .p2_wr_en          (p2_wr_en),
+        .p2_wr_index       (p2_wr_index),
+        .p2_wr_data        (p2_wr_data),
+        .p2_wr_strb        (p2_wr_strb),
+        .wr_p1_compact_accept (core_wr_p1_compact_accept),
+        .wr_p2_accept      (core_wr_p2_accept),
+        .wr_p2_bank_reject (core_wr_p2_bank_reject),
+        .wr_p2_collision   (core_wr_p2_collision),
         .mm_rd_en          (core_rd_en),
         .mm_rd_region      (core_rd_region),
         .mm_rd_index       (core_rd_index),
@@ -888,6 +927,24 @@ module AXI4_Mapping #(
         .mm_rd_valid       (core_rd_valid),
         .mm_rd_error       (core_rd_error)
     );
+
+    always @(posedge clk) begin
+        if (!resetn) begin
+            dual_p1_even_count_r   <= 32'd0;
+            dual_p2_accept_count_r <= 32'd0;
+            dual_p2_reject_count_r <= 32'd0;
+            dual_collision_count_r <= 32'd0;
+        end else begin
+            if (core_wr_p1_compact_accept)
+                dual_p1_even_count_r <= dual_p1_even_count_r + 32'd1;
+            if (core_wr_p2_accept)
+                dual_p2_accept_count_r <= dual_p2_accept_count_r + 32'd1;
+            dual_p2_reject_count_r <= dual_p2_reject_count_r +
+                {31'd0, core_wr_p2_bank_reject} + {31'd0, p2_window_reject};
+            if (core_wr_p2_collision)
+                dual_collision_count_r <= dual_collision_count_r + 32'd1;
+        end
+    end
 
     SPU_Top #(
         .AXI_DATA_WIDTH (AXI_DATA_WIDTH),
