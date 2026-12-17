@@ -15,10 +15,8 @@
  *   pair and beat, the even-row word is followed by the odd-row word; an odd
  *   final row still supplies a zero companion word.  The write-side stride
  *   decoder maps this ABI into eight logical row-slot leaves at 4K depth.
- * - REGION_RESULT reads return packed INT8 result bytes for CPU/DMA readback.
- *   CPU/DMA writes to REGION_RESULT are not part of the normal compute flow;
- *   Result BRAM is written only after PMAU results have been accumulated and
- *   requantized inside PL.
+ * - REGION_RESULT reads return raw INT32 result words for CPU/DMA readback.
+ *   CPU/DMA writes to REGION_RESULT are not part of the normal compute flow.
  *
  * Compute behavior:
  * - ctrl_start snapshots cfg_rows, cfg_cols/cfg_col_beats, cfg_scale, and
@@ -27,18 +25,15 @@
  * - S_RUN issues synchronous reads to Activation and Weight BRAM, delays valid
  *   and last metadata through the d/q/x pipeline, and presents aligned beats
  *   to PMAU_Full through valid/ready handshakes.
- * - S_WAIT_RESULT waits for PMAU result_valid after the final beat of a row,
- *   accumulates the INT32 raw result in the PL row accumulator, and writes the
- *   requantized INT8 byte only when compute_mode[3] requests final emission.
+ * - S_WAIT_RESULT waits for PMAU result_valid after the final beat of a row
+ *   and writes the raw INT32 result (or streams it to SPU in P2 x8 mode).
  * - S_DONE holds completion status for host polling, while S_ERROR holds
  *   invalid-configuration status until cleared or restarted.
  *
  * Default packed mode returns raw INT32 sums for each Q8 block so the current
- * host path can apply per-block Q8_0 scales.  INT8 result mode is only selected
- * when compute_mode[1] is set; across split K-group launches, compute_mode[2]
- * clears the on-chip row accumulator for the first group and compute_mode[3]
- * emits the final requantized INT8 result for the last group.  Sixteen INT8
- * results are packed into each 128-bit Result BRAM word.  The deployed P2 x8
+ * host path can apply per-block Q8_0 scales.  The INT8 requantize path has
+ * been removed (exp1 5.A): S_VALIDATE rejects compute_mode[1], [2] or [3]
+ * through the normal configuration-error status.  The deployed P2 x8
  * raw path is stream-only: raw sums are delivered directly to SPU and do not
  * need a duplicate Result-BRAM retirement before the scheduler advances.
  *-----------------------------------------------------------------------------
@@ -210,15 +205,8 @@ module Matrix_Vector_Multiplication #(
     localparam [3:0] S_DONE         = 4'd3;
     localparam [3:0] S_ERROR        = 4'd4;
     localparam [3:0] S_VALIDATE     = 4'd5;
-    // Final-result handling is deliberately three stages: capture the INT32
-    // accumulated value, requantize it to INT8, then commit Result BRAM.
-    // This prevents the accumulator mux, saturation logic and BRAM routing
-    // from forming one long routed path at 187.5 MHz.
-    localparam [3:0] S_REQUANT_RESULT = 4'd6;
+    // Codes 6, 8, 9 and 10 were the removed INT8 requantize states.
     localparam [3:0] S_DRAIN_RESULT   = 4'd7;
-    localparam [3:0] S_ACCUM_WAIT     = 4'd8;
-    localparam [3:0] S_ACCUM_ADD      = 4'd9;
-    localparam [3:0] S_ACCUM_WRITE    = 4'd10;
     localparam [3:0] S_RAW_STREAM_HOLD = 4'd11;
 
     wire [ACT_BEAT_WIDTH-1:0]   act_compute_data;
@@ -353,29 +341,15 @@ module Matrix_Vector_Multiplication #(
     reg [31:0] result_row_base_r;
     reg [WEIGHT_LOCAL_ADDR_WIDTH-1:0] weight_row_base_r;
     reg group_mode_r;
-    reg result_i8_mode_r;
-    reg result_accum_clear_r;
-    reg result_emit_r;
-    (* ram_style = "block" *)
-    reg signed [ACC_WIDTH-1:0] result_accum_mem [0:MAX_ROWS-1];
-    reg                         result_accum_rd_en_r;
-    reg [15:0]                  result_accum_rd_addr_r;
-    reg signed [ACC_WIDTH-1:0]  result_accum_rd_data_r;
-    reg signed [ACC_WIDTH-1:0]  result_accum_pmau_r;
-    reg signed [ACC_WIDTH-1:0]  result_accum_next_r;
-    reg [RESULT_ADDR_WIDTH-1:0] result_accum_result_addr_r;
-    reg [RESULT_I8_LANE_SHIFT-1:0] result_accum_result_lane_r;
-    reg                         result_accum_emit_r;
-    reg                         result_accum_final_row_r;
+    // Latched at start: any removed INT8 mode bit (compute_mode[3:1]).
+    reg int8_mode_reject_r;
 
     reg result_write_pending_r;
     reg [RESULT_ADDR_WIDTH-1:0] result_write_addr_r;
     (* keep = "true" *)
     reg [RESULT_ADDR_WIDTH-1:0] result_write_addr_bank_r [0:BANK_COUNT-1];
     reg [RESULT_I8_LANE_SHIFT-1:0] result_write_lane_r;
-    reg signed [7:0] result_write_i8_r;
     reg signed [ACC_WIDTH-1:0] result_write_i32_r;
-    reg result_write_is_i8_r;
     reg pair_mode_r;
     reg signed [ACC_WIDTH-1:0] result_row1_data_r;
     reg signed [ACC_WIDTH-1:0] result_row2_data_r;
@@ -401,12 +375,6 @@ module Matrix_Vector_Multiplication #(
     reg [2:0] result_write_slot_r;
     reg result_writes_done_r;
     reg raw_bundle_accepted_r;
-
-    reg result_requant_pending_r;
-    reg signed [ACC_WIDTH-1:0] result_requant_value_r;
-    reg [RESULT_ADDR_WIDTH-1:0] result_requant_addr_r;
-    reg [RESULT_I8_LANE_SHIFT-1:0] result_requant_lane_r;
-    reg result_requant_final_r;
 
     reg feed_valid_r;
     reg feed_last_r;
@@ -470,9 +438,7 @@ module Matrix_Vector_Multiplication #(
     wire [15:0] requested_col_beats =
         (cfg_col_beats != 16'd0) ? cfg_col_beats : auto_col_beats;
     wire        requested_group_mode = compute_mode[0];
-    wire        requested_result_i8_mode = compute_mode[1];
-    wire        requested_result_accum_clear = compute_mode[2];
-    wire        requested_result_emit = compute_mode[3];
+    wire        requested_int8_mode = compute_mode[1] | compute_mode[2] | compute_mode[3];
     wire        requested_pair_mode = compute_mode[4] && compute_mode[0] && !compute_mode[1];
     wire [15:0] requested_group_blocks =
         requested_group_mode ? (requested_col_beats >> 1) : 16'd1;
@@ -510,7 +476,7 @@ module Matrix_Vector_Multiplication #(
     wire pair_lane5_valid = row_lane_valid_r[5];
     wire pair_lane6_valid = row_lane_valid_r[6];
     wire pair_lane7_valid = row_lane_valid_r[7];
-    wire raw_burst_mode = pair_mode_r && group_mode_r && !result_i8_mode_r;
+    wire raw_burst_mode = pair_mode_r && group_mode_r;
     wire pair_compute_ownership = pair_mode_r &&
         ((state_r == S_RUN) || (state_r == S_WAIT_RESULT) ||
          (state_r == S_RAW_STREAM_HOLD) || (state_r == S_DRAIN_RESULT)) &&
@@ -580,8 +546,6 @@ module Matrix_Vector_Multiplication #(
     wire [ACC_WIDTH-1:0] pmau7_result_data;
     wire pmau8_activation_ready, pmau8_weight_ready, pmau8_input_ready, pmau8_result_valid;
     wire [ACC_WIDTH-1:0] pmau8_result_data;
-    wire signed [7:0] pmau_result_i8;
-    wire [4:0] result_requant_shift = cfg_scale[4:0];
     wire pmau_all_results_valid = pmau_result_valid &&
                                   (!pair_lane1_valid || pmau2_result_valid) &&
                                   (!pair_lane2_valid || pmau3_result_valid) &&
@@ -635,8 +599,7 @@ module Matrix_Vector_Multiplication #(
         (!pair_lane6_valid || (pmau7_activation_ready && pmau7_weight_ready)) &&
         (!pair_lane7_valid || (pmau8_activation_ready && pmau8_weight_ready));
     wire pmau_result_fire = pmau_result_valid && pmau_result_ready;
-    wire wait_after_feed =
-        result_i8_mode_r ? feed_group_last_r : feed_last_r;
+    wire wait_after_feed = feed_last_r;
     // In P2 raw x8 mode a block boundary is not necessarily a scheduler
     // boundary. Keep the local-memory stream alive until the bounded eight-block
     // reservation is complete, then clear the read enables once before retire.
@@ -759,7 +722,7 @@ module Matrix_Vector_Multiplication #(
     endfunction
     wire [15:0] issue_read_limit =
         raw_burst_mode ? raw_p2_issue_limit_r :
-        (!result_i8_mode_r && group_mode_r) ? raw_group_issue_limit :
+        group_mode_r ? raw_group_issue_limit :
                                               active_col_beats_r;
     wire p2_can_issue_read =
         (state_r == S_RUN) &&
@@ -775,7 +738,6 @@ module Matrix_Vector_Multiplication #(
     wire can_issue_read = p2_read_fast_safe ? p2_can_issue_read :
                                                legacy_can_issue_read;
     wire issue_read_last =
-        result_i8_mode_r ? (read_beat_idx_r == (active_col_beats_r - 16'd1)) :
         group_mode_r ? (read_beat_idx_r[0] == 1'b1) :
                        (read_beat_idx_r == (active_col_beats_r - 16'd1));
     wire issue_read_group_last =
@@ -783,7 +745,6 @@ module Matrix_Vector_Multiplication #(
 
     wire [31:0] raw_result_value_index = raw_lane_result_index_r[0];
     wire [31:0] result_value_index =
-        result_i8_mode_r ? {16'd0, row_idx_r} :
         group_mode_r ? raw_result_value_index :
                         {16'd0, row_idx_r};
     wire [31:0] pair_result_value_index = raw_lane_result_index_r[1];
@@ -819,30 +780,16 @@ module Matrix_Vector_Multiplication #(
     wire [RESULT_LANE_SHIFT-1:0] result_wr_lane_i32 =
         group_mode_r ? result_value_index[RESULT_LANE_SHIFT-1:0] :
                        {RESULT_LANE_SHIFT{1'b0}};
-    wire [RESULT_ADDR_WIDTH-1:0] result_wr_addr_i8 =
-        result_value_index[RESULT_I8_LANE_SHIFT +: RESULT_ADDR_WIDTH];
-    wire [RESULT_I8_LANE_SHIFT-1:0] result_wr_lane_i8 =
-        result_value_index[RESULT_I8_LANE_SHIFT-1:0];
-    wire [RESULT_ADDR_WIDTH-1:0] result_wr_addr =
-        result_i8_mode_r ? result_wr_addr_i8 : result_wr_addr_i32;
+    wire [RESULT_ADDR_WIDTH-1:0] result_wr_addr = result_wr_addr_i32;
     wire [RESULT_I8_LANE_SHIFT-1:0] result_wr_lane =
-        result_i8_mode_r ? result_wr_lane_i8 :
-                           {{(RESULT_I8_LANE_SHIFT-RESULT_LANE_SHIFT){1'b0}},
-                            result_wr_lane_i32};
+        {{(RESULT_I8_LANE_SHIFT-RESULT_LANE_SHIFT){1'b0}}, result_wr_lane_i32};
     wire result_wr_index_ok =
-        result_i8_mode_r ? (row_idx_r < MAX_ROWS_16) :
         group_mode_r ? (result_value_index < MAX_RESULT_VALUES_32) :
                        (row_idx_r < MAX_ROWS_16);
-    wire result_requant_capture =
-        result_i8_mode_r && result_emit_r;
     wire result_writeback_fire = result_write_pending_r;
 
     assign busy            = (state_r == S_RUN) ||
                              (state_r == S_WAIT_RESULT) ||
-                             (state_r == S_ACCUM_WAIT) ||
-                             (state_r == S_ACCUM_ADD) ||
-                             (state_r == S_ACCUM_WRITE) ||
-                             (state_r == S_REQUANT_RESULT) ||
                              (state_r == S_DRAIN_RESULT) ||
                              (state_r == S_RAW_STREAM_HOLD);
     assign done            = done_r;
@@ -865,14 +812,14 @@ module Matrix_Vector_Multiplication #(
     ) u_pmau (
         .CLK               (CLK),
         .RST               (RST),
-        .compute_mode      (compute_mode[1:0]),
+        .compute_mode      ({1'b0, compute_mode[0]}),
         .activation_data   (act_pmau_data),
         .activation_valid  ((state_r == S_RUN) && pmau_offer_valid),
         .activation_ready  (pmau_activation_ready),
         .input_ready       (pmau_input_ready),
         .activation_last   (feed_last_r),
         .weight_data       (weight_pmau_data),
-        .scale_factor      (result_i8_mode_r ? FP16_ONE : cfg_scale),
+        .scale_factor      (cfg_scale),
         .weight_valid      ((state_r == S_RUN) && pmau_offer_valid),
         .weight_ready      (pmau_weight_ready),
         .weight_last       (feed_last_r),
@@ -889,7 +836,7 @@ module Matrix_Vector_Multiplication #(
         .SCALE_WIDTH       (SCALE_WIDTH), .SCALE_FRAC_BITS (SCALE_FRAC_BITS),
         .RESULT_FIFO_DEPTH (RESULT_FIFO_DEPTH)
     ) u_pmau_pair (
-        .CLK               (CLK), .RST (RST), .compute_mode (compute_mode[1:0]),
+        .CLK               (CLK), .RST (RST), .compute_mode ({1'b0, compute_mode[0]}),
         .activation_data   (act_pmau_data),
         .activation_valid  ((state_r == S_RUN) && pmau_offer_valid && pair_lane1_valid),
         .activation_ready  (pmau2_activation_ready), .input_ready (pmau2_input_ready), .activation_last (feed_last_r),
@@ -907,7 +854,7 @@ module Matrix_Vector_Multiplication #(
         .SCALE_WIDTH       (SCALE_WIDTH), .SCALE_FRAC_BITS (SCALE_FRAC_BITS),
         .RESULT_FIFO_DEPTH (RESULT_FIFO_DEPTH)
     ) u_pmau_quad2 (
-        .CLK               (CLK), .RST (RST), .compute_mode (compute_mode[1:0]),
+        .CLK               (CLK), .RST (RST), .compute_mode ({1'b0, compute_mode[0]}),
         .activation_data   (act_pmau_data),
         .activation_valid  ((state_r == S_RUN) && pmau_offer_valid && pair_lane2_valid),
         .activation_ready  (pmau3_activation_ready), .input_ready (pmau3_input_ready), .activation_last (feed_last_r),
@@ -925,7 +872,7 @@ module Matrix_Vector_Multiplication #(
         .SCALE_WIDTH       (SCALE_WIDTH), .SCALE_FRAC_BITS (SCALE_FRAC_BITS),
         .RESULT_FIFO_DEPTH (RESULT_FIFO_DEPTH)
     ) u_pmau_quad3 (
-        .CLK               (CLK), .RST (RST), .compute_mode (compute_mode[1:0]),
+        .CLK               (CLK), .RST (RST), .compute_mode ({1'b0, compute_mode[0]}),
         .activation_data   (act_pmau_data),
         .activation_valid  ((state_r == S_RUN) && pmau_offer_valid && pair_lane3_valid),
         .activation_ready  (pmau4_activation_ready), .input_ready (pmau4_input_ready), .activation_last (feed_last_r),
@@ -938,34 +885,25 @@ module Matrix_Vector_Multiplication #(
     );
 
     PMAU_Full #(.NUM_LANES(NUM_LANES), .ACT_WIDTH(ACT_WIDTH), .WEIGHT_WIDTH(WEIGHT_WIDTH), .ACC_WIDTH(ACC_WIDTH), .SCALE_WIDTH(SCALE_WIDTH), .SCALE_FRAC_BITS(SCALE_FRAC_BITS), .RESULT_FIFO_DEPTH(RESULT_FIFO_DEPTH)) u_pmau_quad4 (
-        .CLK(CLK), .RST(RST), .compute_mode(compute_mode[1:0]), .activation_data(act_pmau_data),
+        .CLK(CLK), .RST(RST), .compute_mode({1'b0, compute_mode[0]}), .activation_data(act_pmau_data),
         .activation_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane4_valid), .activation_ready(pmau5_activation_ready), .input_ready(pmau5_input_ready), .activation_last(feed_last_r),
         .weight_data(weight_quad4_pmau_data), .scale_factor(cfg_scale), .weight_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane4_valid), .weight_ready(pmau5_weight_ready), .weight_last(feed_last_r),
         .scalar_axpy(16'd0), .result_data(pmau5_result_data), .result_valid(pmau5_result_valid), .result_ready(pmau5_result_ready), .result_last());
     PMAU_Full #(.NUM_LANES(NUM_LANES), .ACT_WIDTH(ACT_WIDTH), .WEIGHT_WIDTH(WEIGHT_WIDTH), .ACC_WIDTH(ACC_WIDTH), .SCALE_WIDTH(SCALE_WIDTH), .SCALE_FRAC_BITS(SCALE_FRAC_BITS), .RESULT_FIFO_DEPTH(RESULT_FIFO_DEPTH)) u_pmau_quad5 (
-        .CLK(CLK), .RST(RST), .compute_mode(compute_mode[1:0]), .activation_data(act_pmau_data),
+        .CLK(CLK), .RST(RST), .compute_mode({1'b0, compute_mode[0]}), .activation_data(act_pmau_data),
         .activation_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane5_valid), .activation_ready(pmau6_activation_ready), .input_ready(pmau6_input_ready), .activation_last(feed_last_r),
         .weight_data(weight_quad5_pmau_data), .scale_factor(cfg_scale), .weight_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane5_valid), .weight_ready(pmau6_weight_ready), .weight_last(feed_last_r),
         .scalar_axpy(16'd0), .result_data(pmau6_result_data), .result_valid(pmau6_result_valid), .result_ready(pmau6_result_ready), .result_last());
     PMAU_Full #(.NUM_LANES(NUM_LANES), .ACT_WIDTH(ACT_WIDTH), .WEIGHT_WIDTH(WEIGHT_WIDTH), .ACC_WIDTH(ACC_WIDTH), .SCALE_WIDTH(SCALE_WIDTH), .SCALE_FRAC_BITS(SCALE_FRAC_BITS), .RESULT_FIFO_DEPTH(RESULT_FIFO_DEPTH)) u_pmau_quad6 (
-        .CLK(CLK), .RST(RST), .compute_mode(compute_mode[1:0]), .activation_data(act_pmau_data),
+        .CLK(CLK), .RST(RST), .compute_mode({1'b0, compute_mode[0]}), .activation_data(act_pmau_data),
         .activation_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane6_valid), .activation_ready(pmau7_activation_ready), .input_ready(pmau7_input_ready), .activation_last(feed_last_r),
         .weight_data(weight_quad6_pmau_data), .scale_factor(cfg_scale), .weight_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane6_valid), .weight_ready(pmau7_weight_ready), .weight_last(feed_last_r),
         .scalar_axpy(16'd0), .result_data(pmau7_result_data), .result_valid(pmau7_result_valid), .result_ready(pmau7_result_ready), .result_last());
     PMAU_Full #(.NUM_LANES(NUM_LANES), .ACT_WIDTH(ACT_WIDTH), .WEIGHT_WIDTH(WEIGHT_WIDTH), .ACC_WIDTH(ACC_WIDTH), .SCALE_WIDTH(SCALE_WIDTH), .SCALE_FRAC_BITS(SCALE_FRAC_BITS), .RESULT_FIFO_DEPTH(RESULT_FIFO_DEPTH)) u_pmau_quad7 (
-        .CLK(CLK), .RST(RST), .compute_mode(compute_mode[1:0]), .activation_data(act_pmau_data),
+        .CLK(CLK), .RST(RST), .compute_mode({1'b0, compute_mode[0]}), .activation_data(act_pmau_data),
         .activation_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane7_valid), .activation_ready(pmau8_activation_ready), .input_ready(pmau8_input_ready), .activation_last(feed_last_r),
         .weight_data(weight_quad7_pmau_data), .scale_factor(cfg_scale), .weight_valid((state_r == S_RUN) && pmau_offer_valid && pair_lane7_valid), .weight_ready(pmau8_weight_ready), .weight_last(feed_last_r),
         .scalar_axpy(16'd0), .result_data(pmau8_result_data), .result_valid(pmau8_result_valid), .result_ready(pmau8_result_ready), .result_last());
-
-    VPU_Result_Requantizer #(
-        .ACC_WIDTH   (ACC_WIDTH),
-        .SHIFT_WIDTH (5)
-    ) u_result_requantizer (
-        .value_in       (result_requant_value_r),
-        .requant_shift  (result_requant_shift),
-        .value_out      (pmau_result_i8)
-    );
 
     wire [15:0] wr_cfg_col_beats =
         (cfg_col_beats != 16'd0) ? cfg_col_beats : auto_col_beats;
@@ -1358,15 +1296,10 @@ module Matrix_Vector_Multiplication #(
         result_wr_data   = {AXI_DATA_WIDTH{1'b0}};
         result_wr_strobe = {(AXI_DATA_WIDTH/8){1'b0}};
         if (result_writeback_fire) begin
-            if (result_write_is_i8_r) begin
-                result_wr_data[8*result_write_lane_r +: 8] = result_write_i8_r;
-                result_wr_strobe[result_write_lane_r] = 1'b1;
-            end else begin
-                result_wr_data[ACC_WIDTH*result_write_lane_r[RESULT_LANE_SHIFT-1:0] +: ACC_WIDTH] =
-                    result_write_i32_r;
-                result_wr_strobe[RESULT_BYTE_COUNT*result_write_lane_r[RESULT_LANE_SHIFT-1:0] +: RESULT_BYTE_COUNT] =
-                    {RESULT_BYTE_COUNT{1'b1}};
-            end
+            result_wr_data[ACC_WIDTH*result_write_lane_r[RESULT_LANE_SHIFT-1:0] +: ACC_WIDTH] =
+                result_write_i32_r;
+            result_wr_strobe[RESULT_BYTE_COUNT*result_write_lane_r[RESULT_LANE_SHIFT-1:0] +: RESULT_BYTE_COUNT] =
+                {RESULT_BYTE_COUNT{1'b1}};
         end
     end
 
@@ -1586,24 +1519,11 @@ module Matrix_Vector_Multiplication #(
             result_row_base_r    <= 32'd0;
             weight_row_base_r   <= {WEIGHT_LOCAL_ADDR_WIDTH{1'b0}};
             group_mode_r         <= 1'b0;
-            result_i8_mode_r     <= 1'b0;
-            result_accum_clear_r <= 1'b0;
-            result_emit_r        <= 1'b0;
-            result_accum_rd_en_r <= 1'b0;
-            result_accum_rd_addr_r <= 16'd0;
-            result_accum_rd_data_r <= {ACC_WIDTH{1'b0}};
-            result_accum_pmau_r <= {ACC_WIDTH{1'b0}};
-            result_accum_next_r <= {ACC_WIDTH{1'b0}};
-            result_accum_result_addr_r <= {RESULT_ADDR_WIDTH{1'b0}};
-            result_accum_result_lane_r <= {RESULT_I8_LANE_SHIFT{1'b0}};
-            result_accum_emit_r <= 1'b0;
-            result_accum_final_row_r <= 1'b0;
+            int8_mode_reject_r   <= 1'b0;
             result_write_pending_r <= 1'b0;
             result_write_addr_r  <= {RESULT_ADDR_WIDTH{1'b0}};
             result_write_lane_r  <= {RESULT_I8_LANE_SHIFT{1'b0}};
-            result_write_i8_r    <= 8'sd0;
             result_write_i32_r   <= {ACC_WIDTH{1'b0}};
-            result_write_is_i8_r <= 1'b0;
             pair_mode_r <= 1'b0;
             result_row1_data_r <= {ACC_WIDTH{1'b0}};
             result_row2_data_r <= {ACC_WIDTH{1'b0}};
@@ -1623,11 +1543,6 @@ module Matrix_Vector_Multiplication #(
             result_write_slot_r <= 3'd0;
             result_writes_done_r <= 1'b0;
             raw_bundle_accepted_r <= 1'b0;
-            result_requant_pending_r <= 1'b0;
-            result_requant_value_r <= {ACC_WIDTH{1'b0}};
-            result_requant_addr_r <= {RESULT_ADDR_WIDTH{1'b0}};
-            result_requant_lane_r <= {RESULT_I8_LANE_SHIFT{1'b0}};
-            result_requant_final_r <= 1'b0;
             spu_raw_valid       <= 1'b0;
             spu_raw_data        <= 32'sd0;
             spu_raw_row         <= 16'd0;
@@ -1713,12 +1628,8 @@ module Matrix_Vector_Multiplication #(
             end
         end else begin
             compute_rd_en  <= 1'b0;
-            result_accum_rd_en_r <= 1'b0;
             result_write_pending_r <= 1'b0;
-            result_requant_pending_r <= 1'b0;
             spu_raw_done  <= 1'b0;
-            if (result_accum_rd_en_r)
-                result_accum_rd_data_r <= result_accum_mem[result_accum_rd_addr_r];
             for (fsm_ram_i = 0; fsm_ram_i < WEIGHT_RAM_TOTAL; fsm_ram_i = fsm_ram_i + 1) begin
                 weight_compute_en_leaf[fsm_ram_i] <= 1'b0;
             end
@@ -1805,9 +1716,7 @@ module Matrix_Vector_Multiplication #(
                         active_rows_r      <= cfg_rows;
                         active_col_beats_r <= requested_col_beats;
                         group_mode_r       <= requested_group_mode;
-                        result_i8_mode_r   <= requested_result_i8_mode;
-                        result_accum_clear_r <= requested_result_accum_clear;
-                        result_emit_r      <= requested_result_emit;
+                        int8_mode_reject_r <= requested_int8_mode;
                         pair_mode_r        <= requested_pair_mode;
                         group_blocks_r     <= requested_group_blocks;
                         active_bank_r      <= cfg_wr_bank;
@@ -1818,7 +1727,7 @@ module Matrix_Vector_Multiplication #(
 
                 S_VALIDATE: begin
                     feed_valid_r <= 1'b0;
-                    if (active_config_invalid) begin
+                    if (active_config_invalid || int8_mode_reject_r) begin
                         error_r <= 1'b1;
                         done_r  <= 1'b1;
                         done_bank_r <= active_bank_r;
@@ -1971,18 +1880,7 @@ module Matrix_Vector_Multiplication #(
                     if (!raw_burst_mode)
                         feed_valid_r <= 1'b0;
                     if (pmau_result_fire) begin
-                        if (result_i8_mode_r) begin
-                            result_accum_rd_en_r <= 1'b1;
-                            result_accum_rd_addr_r <= row_idx_r;
-                            result_accum_pmau_r <= $signed(pmau_result_data);
-                            result_accum_result_addr_r <= result_wr_addr;
-                            result_accum_result_lane_r <= result_wr_lane;
-                            result_accum_emit_r <= result_wr_index_ok && result_requant_capture;
-                            result_accum_final_row_r <= ((row_idx_r + 16'd1) >= active_rows_r);
-                            block_idx_r <= 16'd0;
-                            raw_group_issue_limit_r <= Q8_BLOCK_BEATS_16;
-                            state_r <= result_wr_index_ok ? S_ACCUM_WAIT : S_ERROR;
-                        end else if (result_wr_index_ok &&
+                        if (result_wr_index_ok &&
                                      (!pair_lane1_valid || (pair_result_value_index < MAX_RESULT_VALUES_32)) &&
                                      (!pair_lane2_valid || (quad2_result_value_index < MAX_RESULT_VALUES_32)) &&
                                      (!pair_lane3_valid || (quad3_result_value_index < MAX_RESULT_VALUES_32)) &&
@@ -2003,7 +1901,6 @@ module Matrix_Vector_Multiplication #(
                             result_write_addr_bank_r[active_bank_r] <= result_wr_addr;
                             result_write_lane_r <= result_wr_lane;
                             result_write_i32_r <= pmau_result_data;
-                            result_write_is_i8_r <= 1'b0;
                             result_row1_data_r <= pmau2_result_data; result_row2_data_r <= pmau3_result_data;
                             result_row3_data_r <= pmau4_result_data; result_row4_data_r <= pmau5_result_data;
                             result_row5_data_r <= pmau6_result_data; result_row6_data_r <= pmau7_result_data;
@@ -2107,13 +2004,13 @@ module Matrix_Vector_Multiplication #(
                     end else begin
                     if (result_writeback_fire) begin
                         case (result_write_slot_r)
-                            3'd0: if (pair_lane1_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row1_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row1_addr_r; result_write_lane_r<=result_row1_lane_r; result_write_i32_r<=result_row1_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd1; end else result_writes_done_r<=1'b1;
-                            3'd1: if (pair_lane2_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row2_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row2_addr_r; result_write_lane_r<=result_row2_lane_r; result_write_i32_r<=result_row2_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd2; end else result_writes_done_r<=1'b1;
-                            3'd2: if (pair_lane3_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row3_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row3_addr_r; result_write_lane_r<=result_row3_lane_r; result_write_i32_r<=result_row3_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd3; end else result_writes_done_r<=1'b1;
-                            3'd3: if (pair_lane4_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row4_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row4_addr_r; result_write_lane_r<=result_row4_lane_r; result_write_i32_r<=result_row4_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd4; end else result_writes_done_r<=1'b1;
-                            3'd4: if (pair_lane5_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row5_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row5_addr_r; result_write_lane_r<=result_row5_lane_r; result_write_i32_r<=result_row5_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd5; end else result_writes_done_r<=1'b1;
-                            3'd5: if (pair_lane6_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row6_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row6_addr_r; result_write_lane_r<=result_row6_lane_r; result_write_i32_r<=result_row6_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd6; end else result_writes_done_r<=1'b1;
-                            3'd6: if (pair_lane7_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row7_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row7_addr_r; result_write_lane_r<=result_row7_lane_r; result_write_i32_r<=result_row7_data_r; result_write_is_i8_r<=1'b0; result_write_slot_r<=3'd7; end else result_writes_done_r<=1'b1;
+                            3'd0: if (pair_lane1_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row1_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row1_addr_r; result_write_lane_r<=result_row1_lane_r; result_write_i32_r<=result_row1_data_r; result_write_slot_r<=3'd1; end else result_writes_done_r<=1'b1;
+                            3'd1: if (pair_lane2_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row2_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row2_addr_r; result_write_lane_r<=result_row2_lane_r; result_write_i32_r<=result_row2_data_r; result_write_slot_r<=3'd2; end else result_writes_done_r<=1'b1;
+                            3'd2: if (pair_lane3_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row3_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row3_addr_r; result_write_lane_r<=result_row3_lane_r; result_write_i32_r<=result_row3_data_r; result_write_slot_r<=3'd3; end else result_writes_done_r<=1'b1;
+                            3'd3: if (pair_lane4_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row4_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row4_addr_r; result_write_lane_r<=result_row4_lane_r; result_write_i32_r<=result_row4_data_r; result_write_slot_r<=3'd4; end else result_writes_done_r<=1'b1;
+                            3'd4: if (pair_lane5_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row5_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row5_addr_r; result_write_lane_r<=result_row5_lane_r; result_write_i32_r<=result_row5_data_r; result_write_slot_r<=3'd5; end else result_writes_done_r<=1'b1;
+                            3'd5: if (pair_lane6_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row6_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row6_addr_r; result_write_lane_r<=result_row6_lane_r; result_write_i32_r<=result_row6_data_r; result_write_slot_r<=3'd6; end else result_writes_done_r<=1'b1;
+                            3'd6: if (pair_lane7_valid) begin result_write_pending_r<=1'b1; result_write_addr_r<=result_row7_addr_r; result_write_addr_bank_r[active_bank_r]<=result_row7_addr_r; result_write_lane_r<=result_row7_lane_r; result_write_i32_r<=result_row7_data_r; result_write_slot_r<=3'd7; end else result_writes_done_r<=1'b1;
                             default: result_writes_done_r <= 1'b1;
                         endcase
                         spu_raw_valid <= 1'b1;
@@ -2201,77 +2098,12 @@ module Matrix_Vector_Multiplication #(
                     end
                 end
 
-                S_ACCUM_WAIT: begin
-                    feed_valid_r <= 1'b0;
-                    state_r <= S_ACCUM_ADD;
-                end
-
-                S_ACCUM_ADD: begin
-                    feed_valid_r <= 1'b0;
-                    result_accum_next_r <=
-                        (result_accum_clear_r ? {ACC_WIDTH{1'b0}} :
-                                                result_accum_rd_data_r) +
-                        result_accum_pmau_r;
-                    state_r <= S_ACCUM_WRITE;
-                end
-
-                S_ACCUM_WRITE: begin
-                    feed_valid_r <= 1'b0;
-                    result_accum_mem[row_idx_r] <= result_accum_next_r;
-
-                    if (result_accum_emit_r) begin
-                        result_requant_pending_r <= 1'b1;
-                        result_requant_value_r   <= result_accum_next_r;
-                        result_requant_addr_r    <= result_accum_result_addr_r;
-                        result_requant_lane_r    <= result_accum_result_lane_r;
-                        result_requant_final_r   <= result_accum_final_row_r;
-                    end
-
-                    if (result_accum_final_row_r) begin
-                        if (result_accum_emit_r)
-                            state_r <= S_REQUANT_RESULT;
-                        else begin
-                            done_r  <= 1'b1;
-                            state_r <= S_DONE;
-                        end
-                    end else begin
-                        row_idx_r         <= row_idx_r + 16'd1;
-                        read_beat_idx_r   <= 16'd0;
-                        result_row_base_r <= result_row_base_r + 32'd1;
-                        if (row_idx_r[2:0] == 3'd7)
-                            weight_row_base_r <= weight_row_base_r +
-                                                 active_col_beats_r;
-                        state_r           <= result_accum_emit_r ?
-                                             S_REQUANT_RESULT : S_RUN;
-                    end
-                end
-
-                S_REQUANT_RESULT: begin
-                    feed_valid_r <= 1'b0;
-                    if (result_requant_pending_r) begin
-                        result_write_pending_r <= 1'b1;
-                        result_write_addr_r    <= result_requant_addr_r;
-                        result_write_addr_bank_r[active_bank_r] <= result_requant_addr_r;
-                        result_write_lane_r    <= result_requant_lane_r;
-                        result_write_i8_r      <= pmau_result_i8;
-                        result_write_is_i8_r   <= 1'b1;
-
-                        if (result_requant_final_r)
-                            state_r <= S_DRAIN_RESULT;
-                        else
-                            state_r <= S_RUN;
-                    end else begin
-                        error_r <= 1'b1;
-                        state_r <= S_ERROR;
-                    end
-                end
-
                 S_DRAIN_RESULT: begin
                     feed_valid_r <= 1'b0;
                     done_r       <= 1'b1;
                     done_bank_r  <= active_bank_r;
                     done_job_id_r <= active_job_id_r;
-                    spu_raw_done <= !result_i8_mode_r;
+                    spu_raw_done <= 1'b1;
                     state_r      <= S_DONE;
                 end
 
@@ -2283,9 +2115,7 @@ module Matrix_Vector_Multiplication #(
                         active_rows_r       <= cfg_rows;
                         active_col_beats_r  <= requested_col_beats;
                         group_mode_r        <= requested_group_mode;
-                        result_i8_mode_r    <= requested_result_i8_mode;
-                        result_accum_clear_r <= requested_result_accum_clear;
-                        result_emit_r        <= requested_result_emit;
+                        int8_mode_reject_r <= requested_int8_mode;
                         pair_mode_r          <= requested_pair_mode;
                         group_blocks_r      <= requested_group_blocks;
                         active_bank_r        <= cfg_wr_bank;
@@ -2316,9 +2146,7 @@ module Matrix_Vector_Multiplication #(
                         active_rows_r      <= cfg_rows;
                         active_col_beats_r <= requested_col_beats;
                         group_mode_r       <= requested_group_mode;
-                        result_i8_mode_r   <= requested_result_i8_mode;
-                        result_accum_clear_r <= requested_result_accum_clear;
-                        result_emit_r      <= requested_result_emit;
+                        int8_mode_reject_r <= requested_int8_mode;
                         pair_mode_r        <= requested_pair_mode;
                         group_blocks_r     <= requested_group_blocks;
                         active_bank_r      <= cfg_wr_bank;

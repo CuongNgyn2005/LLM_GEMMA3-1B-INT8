@@ -5,10 +5,11 @@
  *
  * SPU_Top is integrated below AXI4_Mapping, next to the existing VPU/GEMV
  * core.  It exposes a small command interface, local memory windows, status,
- * and capability bits.  Quantization, Q8 scale accumulation, SiLU/Mul,
- * RMSNorm, RoPE, Softmax, and copy self-test are exposed through local-memory
- * commands.  The VPU raw stream input lets GEMV partial INT32 results exercise
- * the SPU accumulator directly, with counters exposed for host/testbench
+ * and capability bits.  SPU commands are the FP32 modes of TASK exp1
+ * (RMSNORM_MUL, ROPE_NEOX, SOFTMAX, GEGLU) run by SPU_Controller on SPU_IN
+ * and the SPU windows of SPU_Memory (INB, OUT, ROPE, MASK, GELU).  The
+ * VPU raw stream input lets GEMV partial INT32 results exercise the SPU
+ * accumulator directly, with counters exposed for host/testbench
  * observability.
  *-----------------------------------------------------------------------------
  */
@@ -34,6 +35,8 @@ module SPU_Top #(
     input  wire [31:0]                       spu_len,
     input  wire [31:0]                       spu_aux0,
     input  wire [31:0]                       spu_aux1,
+    input  wire [31:0]                       spu_aux2,
+    input  wire [31:0]                       spu_aux3,
 
     output wire                              spu_busy,
     output wire                              spu_done,
@@ -106,7 +109,22 @@ module SPU_Top #(
     input  wire [31:0]                       mm_rd_index,
     output wire [AXI_DATA_WIDTH-1:0]         mm_rd_data,
     output wire                              mm_rd_valid,
-    output wire                              mm_rd_error
+    output wire                              mm_rd_error,
+
+    // SPU FP32 windows (0x400000-0x44FFFF): region 0 INB, 1 OUT, 2 ROPE,
+    // 3 MASK, 4 GELU; index = 128-bit word inside the window.
+    input  wire                              mm2_wr_en,
+    input  wire [2:0]                        mm2_wr_region,
+    input  wire [12:0]                       mm2_wr_index,
+    input  wire [127:0]                      mm2_wr_data,
+    input  wire [15:0]                       mm2_wr_strb,
+
+    input  wire                              mm2_rd_en,
+    input  wire [2:0]                        mm2_rd_region,
+    input  wire [12:0]                       mm2_rd_index,
+    output wire [127:0]                      mm2_rd_data,
+    output wire                              mm2_rd_valid,
+    output wire                              mm2_rd_error
 );
 
     function integer clog2;
@@ -142,12 +160,6 @@ module SPU_Top #(
     localparam integer STREAM_FIFO_COUNT_WIDTH = clog2(STREAM_FIFO_DEPTH + 1);
     localparam integer LOCAL_MEM_ADDR_WIDTH = (WORD_DEPTH <= 1) ? 1 : $clog2(WORD_DEPTH);
 
-    // Unit engines exist, but they are not yet wired through the GGML graph.
-    // Keep their capability bits clear until end-to-end numerical validation.
-    wire silu_supported = 1'b0;
-    wire rmsnorm_supported = 1'b0;
-    wire rope_supported = 1'b0;
-    wire softmax_supported = 1'b0;
     reg stream_accum_start_r;
     wire stream_accum_busy;
     wire stream_accum_entry_done;
@@ -455,26 +467,20 @@ module SPU_Top #(
     wire core_mem3_scratch_en = bundle8_active ? b8_mem3_en : legacy_core_mem3_scratch_en;
     wire [31:0] core_mem3_scratch_index = bundle8_active ? b8_mem3_index : legacy_core_mem3_scratch_index;
 
-    // Capability map:
-    // bit 0  : SPU framework present
-    // bit 1  : fixed-point quantize-to-INT8 payload supported
-    // bit 2  : SPU_SiLU_Mul numerical datapath supported
-    // bit 3  : SPU_RMSNorm numerical datapath supported
-    // bit 4  : SPU_RoPE numerical datapath supported
-    // bit 5  : SPU_Softmax numerical datapath supported
-    // bit 6  : Q8 raw-block scale accumulation supported
-    // bit 7  : COPY self-test command supported
-    // bit 8  : VPU raw-result stream accumulator connected
-    // bit 9  : VPU stream uses SPU_PARAM scale table and writes SPU_OUT rows
-    // bits 31:16 expose implemented words per SPU memory window.
-    // bit 12 : SPU_PARAM is split into two independent banks; the inactive P3
-    //          bank may be loaded while the stream reads the active one
-    // bit 11 is P3 dense split-scale support.  Arithmetic capabilities for
-    // SiLU/RMSNorm/RoPE/Softmax deliberately remain clear until graph routing
-    // has its own end-to-end numerical contract.
-    assign spu_caps = {WORD_DEPTH_16, 3'd0, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1, 1'b1,
-                       softmax_supported, rope_supported, rmsnorm_supported,
-                       silu_supported, 1'b1, 1'b1};
+    // Capability map (TASK exp1 section 3.2):
+    // bit 0     : SPU framework present
+    // bits 7:1  : 0 (Q8.8 quantize/SiLU/RMSNorm/RoPE/Softmax/scale-accum/COPY
+    //             commands removed)
+    // bit 8     : VPU raw-result stream accumulator connected
+    // bit 9     : VPU stream uses SPU_PARAM scale table and writes SPU_OUT rows
+    // bit 10    : unchanged P2/P3 stream bit
+    // bit 11    : P3 dense split-scale support
+    // bit 12    : SPU_PARAM split into two banks (P3 double buffer)
+    // bit 13    : 0 here; AXI4_Mapping ORs the dual weight port bit
+    // bit 14    : FP32 SPU modes 0x10-0x13 and SPU windows present
+    // bit 15    : 0
+    // bits 31:16: implemented words per SPU memory window
+    assign spu_caps = {WORD_DEPTH_16, 1'b0, 1'b1, 1'b0, 5'b11111, 7'b0, 1'b1};
 
     assign vpu_stream_count = bundle8_active ? b8_count : vpu_stream_count_r;
     assign vpu_stream_done_count = bundle8_active ? b8_done_count : vpu_stream_done_count_r;
@@ -884,6 +890,20 @@ module SPU_Top #(
         .error            (stream_accum_pair_error), .error_code ()
     );
 
+    // A start is refused with STREAM_BUSY (5) unless the VPU stream is idle
+    // (status bit 4) and holds no P3 bank lock.
+    wire spu_stream_locked = !(vpu_stream_status[4] && !effective_stream_lock_valid);
+
+    wire          fm_inb_en, fm_outa_en, fm_outa_we, fm_outb_we, fm_rope_en, fm_mask_en;
+    wire [11:0]   fm_inb_idx, fm_outa_idx, fm_outb_idx;
+    wire [15:0]   fm_outa_be, fm_outb_be;
+    wire [127:0]  fm_inb_data, fm_outa_wdata, fm_outa_data, fm_outb_wdata;
+    wire [127:0]  fm_rope_data, fm_mask_data;
+    wire [6:0]    fm_rope_idx, fm_mask_idx;
+    wire [3:0]    fm_gelu_en;
+    wire [4*13-1:0]  fm_gelu_idx;
+    wire [4*128-1:0] fm_gelu_data;
+
     SPU_Controller #(
         .AXI_DATA_WIDTH (AXI_DATA_WIDTH),
         .WORD_DEPTH     (WORD_DEPTH),
@@ -891,13 +911,16 @@ module SPU_Top #(
     ) u_spu_controller (
         .clk          (clk),
         .resetn       (resetn),
-        .start        (spu_start && !effective_stream_lock_valid && (!bundle8_active || b8_status[4])),
+        .start        (spu_start),
+        .stream_locked(spu_stream_locked),
         .clear_done   (spu_clear_done),
         .soft_reset   (spu_soft_reset),
         .mode         (spu_mode),
         .len          (spu_len),
         .aux0         (spu_aux0),
         .aux1         (spu_aux1),
+        .aux2         (spu_aux2),
+        .aux3         (spu_aux3),
         .busy         (spu_busy),
         .done         (spu_done),
         .error        (spu_error),
@@ -908,7 +931,70 @@ module SPU_Top #(
         .mem_index    (ctrl_mem_index),
         .mem_wdata    (ctrl_mem_wdata),
         .mem_wstrb    (ctrl_mem_wstrb),
-        .mem_rdata    (core_mem_rdata)
+        .mem_rdata    (core_mem_rdata),
+        .inb_en       (fm_inb_en),
+        .inb_idx      (fm_inb_idx),
+        .inb_data     (fm_inb_data),
+        .outa_en      (fm_outa_en),
+        .outa_we      (fm_outa_we),
+        .outa_idx     (fm_outa_idx),
+        .outa_be      (fm_outa_be),
+        .outa_wdata   (fm_outa_wdata),
+        .outa_data    (fm_outa_data),
+        .outb_we      (fm_outb_we),
+        .outb_idx     (fm_outb_idx),
+        .outb_be      (fm_outb_be),
+        .outb_wdata   (fm_outb_wdata),
+        .rope_en      (fm_rope_en),
+        .rope_idx     (fm_rope_idx),
+        .rope_data    (fm_rope_data),
+        .mask_en      (fm_mask_en),
+        .mask_idx     (fm_mask_idx),
+        .mask_data    (fm_mask_data),
+        .gelu_en      (fm_gelu_en),
+        .gelu_idx     (fm_gelu_idx),
+        .gelu_data    (fm_gelu_data)
+    );
+
+    SPU_Memory #(
+        .READ_LAT     (3)
+    ) u_spu_memory (
+        .clk          (clk),
+        .resetn       (resetn),
+        .ctrl_busy    (spu_busy),
+        .wr_en        (mm2_wr_en),
+        .wr_region    (mm2_wr_region),
+        .wr_index     (mm2_wr_index),
+        .wr_data      (mm2_wr_data),
+        .wr_strb      (mm2_wr_strb),
+        .rd_en        (mm2_rd_en),
+        .rd_region    (mm2_rd_region),
+        .rd_index     (mm2_rd_index),
+        .rd_data      (mm2_rd_data),
+        .rd_valid     (mm2_rd_valid),
+        .rd_error     (mm2_rd_error),
+        .inb_en       (fm_inb_en),
+        .inb_idx      (fm_inb_idx),
+        .inb_data     (fm_inb_data),
+        .outa_en      (fm_outa_en),
+        .outa_we      (fm_outa_we),
+        .outa_idx     (fm_outa_idx),
+        .outa_be      (fm_outa_be),
+        .outa_wdata   (fm_outa_wdata),
+        .outa_data    (fm_outa_data),
+        .outb_we      (fm_outb_we),
+        .outb_idx     (fm_outb_idx),
+        .outb_be      (fm_outb_be),
+        .outb_wdata   (fm_outb_wdata),
+        .rope_en      (fm_rope_en),
+        .rope_idx     (fm_rope_idx),
+        .rope_data    (fm_rope_data),
+        .mask_en      (fm_mask_en),
+        .mask_idx     (fm_mask_idx),
+        .mask_data    (fm_mask_data),
+        .gelu_en      (fm_gelu_en),
+        .gelu_idx     (fm_gelu_idx),
+        .gelu_data    (fm_gelu_data)
     );
 
     SPU_Local_Memory #(

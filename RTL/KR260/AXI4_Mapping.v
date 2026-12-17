@@ -133,6 +133,19 @@ module AXI4_Mapping #(
     localparam [31:0] SPU_PARAM_END_ADDR    = 32'h003C_0000;
     localparam [31:0] SPU_SCRATCH_BASE_ADDR = 32'h003C_0000;
     localparam [31:0] SPU_SCRATCH_END_ADDR  = 32'h0040_0000;
+    // SPU FP32 windows (TASK exp1 section 3.1).  The rest of
+    // 0x400000-0x4FFFFF is unmapped: reads return a decode error, writes are
+    // dropped.
+    localparam [31:0] SPU_WIN_INB_BASE_ADDR  = 32'h0040_0000;
+    localparam [31:0] SPU_WIN_INB_END_ADDR   = 32'h0041_0000;
+    localparam [31:0] SPU_WIN_OUT_BASE_ADDR  = 32'h0041_0000;
+    localparam [31:0] SPU_WIN_OUT_END_ADDR   = 32'h0042_0000;
+    localparam [31:0] SPU_WIN_ROPE_BASE_ADDR = 32'h0042_0000;
+    localparam [31:0] SPU_WIN_ROPE_END_ADDR  = 32'h0042_0800;
+    localparam [31:0] SPU_WIN_MASK_BASE_ADDR = 32'h0042_1000;
+    localparam [31:0] SPU_WIN_MASK_END_ADDR  = 32'h0042_1800;
+    localparam [31:0] SPU_WIN_GELU_BASE_ADDR = 32'h0043_0000;
+    localparam [31:0] SPU_WIN_GELU_END_ADDR  = 32'h0045_0000;
 
     localparam [1:0] REGION_ACT    = 2'd0;
     localparam [1:0] REGION_WEIGHT = 2'd1;
@@ -208,6 +221,53 @@ module AXI4_Mapping #(
                 ((addr >= SPU_OUT_BASE_ADDR) && (addr < SPU_OUT_END_ADDR)) ||
                 ((addr >= SPU_PARAM_BASE_ADDR) && (addr < SPU_PARAM_END_ADDR)) ||
                 ((addr >= SPU_SCRATCH_BASE_ADDR) && (addr < SPU_SCRATCH_END_ADDR));
+        end
+    endfunction
+
+    function is_spu_win_addr;
+        input [31:0] addr;
+        begin
+            is_spu_win_addr =
+                ((addr >= SPU_WIN_INB_BASE_ADDR)  && (addr < SPU_WIN_INB_END_ADDR))  ||
+                ((addr >= SPU_WIN_OUT_BASE_ADDR)  && (addr < SPU_WIN_OUT_END_ADDR))  ||
+                ((addr >= SPU_WIN_ROPE_BASE_ADDR) && (addr < SPU_WIN_ROPE_END_ADDR)) ||
+                ((addr >= SPU_WIN_MASK_BASE_ADDR) && (addr < SPU_WIN_MASK_END_ADDR)) ||
+                ((addr >= SPU_WIN_GELU_BASE_ADDR) && (addr < SPU_WIN_GELU_END_ADDR));
+        end
+    endfunction
+
+    // region 0 INB, 1 OUT, 2 ROPE, 3 MASK, 4 GELU
+    function [2:0] spu_win_region;
+        input [31:0] addr;
+        begin
+            if (addr < SPU_WIN_OUT_BASE_ADDR)
+                spu_win_region = 3'd0;
+            else if (addr < SPU_WIN_ROPE_BASE_ADDR)
+                spu_win_region = 3'd1;
+            else if (addr < SPU_WIN_MASK_BASE_ADDR)
+                spu_win_region = 3'd2;
+            else if (addr < SPU_WIN_GELU_BASE_ADDR)
+                spu_win_region = 3'd3;
+            else
+                spu_win_region = 3'd4;
+        end
+    endfunction
+
+    function [12:0] spu_win_index;
+        input [31:0] addr;
+        reg [31:0] off;
+        begin
+            if (addr < SPU_WIN_OUT_BASE_ADDR)
+                off = addr - SPU_WIN_INB_BASE_ADDR;
+            else if (addr < SPU_WIN_ROPE_BASE_ADDR)
+                off = addr - SPU_WIN_OUT_BASE_ADDR;
+            else if (addr < SPU_WIN_MASK_BASE_ADDR)
+                off = addr - SPU_WIN_ROPE_BASE_ADDR;
+            else if (addr < SPU_WIN_GELU_BASE_ADDR)
+                off = addr - SPU_WIN_MASK_BASE_ADDR;
+            else
+                off = addr - SPU_WIN_GELU_BASE_ADDR;
+            spu_win_index = off[16:4];
         end
     endfunction
 
@@ -321,6 +381,8 @@ module AXI4_Mapping #(
     reg [31:0] cfg_spu_len_reg;
     reg [31:0] cfg_spu_aux0_reg;
     reg [31:0] cfg_spu_aux1_reg;
+    reg [31:0] cfg_spu_aux2_reg;
+    reg [31:0] cfg_spu_aux3_reg;
     reg [31:0] cfg_stream_mode_reg;
 
     wire core_busy;
@@ -455,6 +517,8 @@ module AXI4_Mapping #(
                 16'h00D0: reg_read_word32 = cfg_spu_len_reg;
                 16'h00E0: reg_read_word32 = cfg_spu_aux0_reg;
                 16'h00E4: reg_read_word32 = cfg_spu_aux1_reg;
+                16'h00E8: reg_read_word32 = cfg_spu_aux2_reg;
+                16'h00EC: reg_read_word32 = cfg_spu_aux3_reg;
                 16'h00F0: reg_read_word32 = spu_caps | SPU_CAP_DUAL_WEIGHT_PORT;
                 16'h00F4: reg_read_word32 = STREAM_PROTOCOL_VERSION;
                 16'h00F8: reg_read_word32 = BITSTREAM_ID;
@@ -564,6 +628,7 @@ module AXI4_Mapping #(
         wr_decode_en && is_spu_mem_addr(wr_decode_addr) &&
         spu_mem_index_in_range(wr_decode_addr);
     wire [31:0] spu_wr_index_w = spu_mem_index(wr_decode_addr);
+    wire spu_win_wr_hit = wr_decode_en && is_spu_win_addr(wr_decode_addr);
 
     reg core_start_r;
     reg core_clear_done_r;
@@ -580,6 +645,11 @@ module AXI4_Mapping #(
     reg [31:0] spu_wr_index_r;
     reg [AXI_DATA_WIDTH-1:0] spu_wr_data_r;
     reg [(AXI_DATA_WIDTH/8)-1:0] spu_wr_strb_r;
+    reg spu_win_wr_en_r;
+    reg [2:0] spu_win_wr_region_r;
+    reg [12:0] spu_win_wr_index_r;
+    reg [127:0] spu_win_wr_data_r;
+    reg [15:0] spu_win_wr_strb_r;
 
     // Mapping write path:
     // - register writes update cfg_* registers or generate control pulses;
@@ -606,6 +676,8 @@ module AXI4_Mapping #(
             cfg_spu_len_reg   <= 32'd0;
             cfg_spu_aux0_reg  <= 32'd0;
             cfg_spu_aux1_reg  <= 32'd0;
+            cfg_spu_aux2_reg  <= 32'd0;
+            cfg_spu_aux3_reg  <= 32'd0;
             cfg_stream_mode_reg <= 32'd0;
             core_completion_wait_spu_r <= 1'b0;
             wr_decode_en_r    <= 1'b0;
@@ -627,6 +699,11 @@ module AXI4_Mapping #(
             spu_wr_index_r    <= 32'd0;
             spu_wr_data_r     <= {AXI_DATA_WIDTH{1'b0}};
             spu_wr_strb_r     <= {(AXI_DATA_WIDTH/8){1'b0}};
+            spu_win_wr_en_r      <= 1'b0;
+            spu_win_wr_region_r  <= 3'd0;
+            spu_win_wr_index_r   <= 13'd0;
+            spu_win_wr_data_r    <= 128'd0;
+            spu_win_wr_strb_r    <= 16'd0;
         end else begin
             wr_decode_en_r <= map_wr_en;
             if (map_wr_en) begin
@@ -642,6 +719,7 @@ module AXI4_Mapping #(
             spu_soft_reset_r  <= spu_soft_reset_hit;
             core_wr_en_r      <= core_wr_hit;
             spu_wr_en_r       <= spu_wr_hit;
+            spu_win_wr_en_r      <= spu_win_wr_hit;
 
             if (ctrl_start_hit)
                 core_completion_wait_spu_r <=
@@ -664,6 +742,13 @@ module AXI4_Mapping #(
                 spu_wr_strb_r   <= wr_decode_strb;
             end
 
+            if (spu_win_wr_hit) begin
+                spu_win_wr_region_r <= spu_win_region(wr_decode_addr);
+                spu_win_wr_index_r  <= spu_win_index(wr_decode_addr);
+                spu_win_wr_data_r   <= wr_decode_data[127:0];
+                spu_win_wr_strb_r   <= wr_decode_strb[15:0];
+            end
+
             if (wr_decode_en && is_reg_addr(wr_decode_addr)) begin
                 case (wr_decode_addr[15:0])
                     16'h0020: cfg_rows_reg      <= apply_wstrb32(cfg_rows_reg, wr_data32, wr_strb4);
@@ -684,6 +769,8 @@ module AXI4_Mapping #(
                     16'h00D0: cfg_spu_len_reg   <= apply_wstrb32(cfg_spu_len_reg, wr_data32, wr_strb4);
                     16'h00E0: cfg_spu_aux0_reg  <= apply_wstrb32(cfg_spu_aux0_reg, wr_data32, wr_strb4);
                     16'h00E4: cfg_spu_aux1_reg  <= apply_wstrb32(cfg_spu_aux1_reg, wr_data32, wr_strb4);
+                    16'h00E8: cfg_spu_aux2_reg  <= apply_wstrb32(cfg_spu_aux2_reg, wr_data32, wr_strb4);
+                    16'h00EC: cfg_spu_aux3_reg  <= apply_wstrb32(cfg_spu_aux3_reg, wr_data32, wr_strb4);
                     // Mode changes are accepted only when the raw stream is
                     // fully quiescent.  This prevents one FIFO from mixing
                     // the retained P2 packed-scale ABI with P3 split scales.
@@ -737,22 +824,38 @@ module AXI4_Mapping #(
     wire spu_rd_valid;
     wire spu_rd_error;
 
+    // SPU windows: a read class of their own (same pipelined mechanism as
+    // the SPU windows, fixed latency inside SPU_Memory).
+    wire mmio_spu_win_rd_en_w = rd_req_en_r && is_spu_win_addr(rd_req_addr_local);
+    reg mmio_spu_win_rd_en_r;
+    reg [2:0] spu_win_rd_region_r;
+    reg [12:0] spu_win_rd_index_r;
+    wire [127:0] spu_win_rd_data;
+    wire spu_win_rd_valid;
+    wire spu_win_rd_error;
+
     // SPU RAM accepts one read per clock. Keep consecutive SPU reads in
     // flight, but drain before changing to/from the variable-latency register,
     // invalid-address, or raw RESULT paths. MY_IP reserves response storage.
     reg [4:0] rd_outstanding_r;
     reg rd_spu_active_r;
+    reg rd_spu_win_active_r;
     wire incoming_spu = is_spu_mem_addr(local32(map_rd_addr)) &&
                         spu_mem_index_in_range(local32(map_rd_addr));
+    wire incoming_spu_win = is_spu_win_addr(local32(map_rd_addr));
     assign map_rd_ready = (rd_outstanding_r == 0) ||
-                         (rd_spu_active_r && incoming_spu);
+                         (rd_spu_active_r && incoming_spu) ||
+                         (rd_spu_win_active_r && incoming_spu_win);
     always @(posedge clk) begin
         if (!resetn) begin
             rd_outstanding_r <= 0;
             rd_spu_active_r <= 1'b0;
+            rd_spu_win_active_r <= 1'b0;
         end else begin
-            if (map_rd_en)
+            if (map_rd_en) begin
                 rd_spu_active_r <= incoming_spu;
+                rd_spu_win_active_r <= incoming_spu_win;
+            end
             case ({map_rd_en, map_rd_valid})
                 2'b10: rd_outstanding_r <= rd_outstanding_r + 1'b1;
                 2'b01: rd_outstanding_r <= rd_outstanding_r - 1'b1;
@@ -791,6 +894,9 @@ module AXI4_Mapping #(
             mmio_spu_rd_en_r <= 1'b0;
             spu_rd_region_r <= SPU_REGION_IN;
             spu_rd_index_r <= 32'd0;
+            mmio_spu_win_rd_en_r <= 1'b0;
+            spu_win_rd_region_r <= 3'd0;
+            spu_win_rd_index_r <= 13'd0;
         end else begin
             map_rd_valid <= 1'b0;
             map_rd_error <= 1'b0;
@@ -808,8 +914,13 @@ module AXI4_Mapping #(
                 spu_rd_region_r <= spu_rd_region_w;
                 spu_rd_index_r  <= spu_rd_index_w;
             end
+            mmio_spu_win_rd_en_r <= mmio_spu_win_rd_en_w;
+            if (mmio_spu_win_rd_en_w) begin
+                spu_win_rd_region_r <= spu_win_region(rd_req_addr_local);
+                spu_win_rd_index_r  <= spu_win_index(rd_req_addr_local);
+            end
 
-            if (rd_req_en_r && !mmio_spu_rd_en_w) begin
+            if (rd_req_en_r && !mmio_spu_rd_en_w && !mmio_spu_win_rd_en_w) begin
                 rd_pending_r <= 1'b1;
                 if (is_result_addr(rd_req_addr_local) && mem_index_in_range(rd_req_addr_local))
                     rd_pending_kind_r <= RD_KIND_CORE;
@@ -831,6 +942,10 @@ module AXI4_Mapping #(
                 map_rd_valid <= 1'b1;
                 map_rd_data <= spu_rd_data;
                 map_rd_error <= spu_rd_error;
+            end else if (spu_win_rd_valid) begin
+                map_rd_valid <= 1'b1;
+                map_rd_data <= spu_win_rd_data;
+                map_rd_error <= spu_win_rd_error;
             end else if (rd_pending_ready) begin
                 map_rd_valid <= 1'b1;
                 if (rd_pending_kind_r == RD_KIND_CORE) begin
@@ -963,6 +1078,8 @@ module AXI4_Mapping #(
         .spu_len         (cfg_spu_len_reg),
         .spu_aux0        (cfg_spu_aux0_reg),
         .spu_aux1        (cfg_spu_aux1_reg),
+        .spu_aux2        (cfg_spu_aux2_reg),
+        .spu_aux3        (cfg_spu_aux3_reg),
         .spu_busy        (spu_busy),
         .spu_done        (spu_done),
         .spu_error       (spu_error),
@@ -1023,6 +1140,17 @@ module AXI4_Mapping #(
         .mm_rd_index     (spu_rd_index),
         .mm_rd_data      (spu_rd_data),
         .mm_rd_valid     (spu_rd_valid),
-        .mm_rd_error     (spu_rd_error)
+        .mm_rd_error     (spu_rd_error),
+        .mm2_wr_en       (spu_win_wr_en_r),
+        .mm2_wr_region   (spu_win_wr_region_r),
+        .mm2_wr_index    (spu_win_wr_index_r),
+        .mm2_wr_data     (spu_win_wr_data_r),
+        .mm2_wr_strb     (spu_win_wr_strb_r),
+        .mm2_rd_en       (mmio_spu_win_rd_en_r),
+        .mm2_rd_region   (spu_win_rd_region_r),
+        .mm2_rd_index    (spu_win_rd_index_r),
+        .mm2_rd_data     (spu_win_rd_data),
+        .mm2_rd_valid    (spu_win_rd_valid),
+        .mm2_rd_error    (spu_win_rd_error)
     );
 endmodule
