@@ -21,6 +21,10 @@
  * that it becomes the active bundle. If another FIFO entry exists, the
  * look-ahead slot is replaced on that handoff edge.
  *
+ * Reset covers valid bits, state, pointers, counters and status only.  FIFO
+ * entries (LUTRAM), look-ahead data, cached words and memory address/data are
+ * qualified by a valid bit and have no reset.
+ *
  * Timing rule: no clock may be added between a FIFO pop and the fourth PARAM
  * read request.  A bundle popped while a last_block bundle launches issues
  * that request one clock before the first SPU_OUT write on the same ports.
@@ -57,7 +61,7 @@ module SPU_VPU_Stream8 #(
     output reg  [1:0]                   mem0_region,
     output reg  [31:0]                  mem0_index,
     output reg  [AXI_DATA_WIDTH-1:0]    mem0_wdata,
-    output reg  [(AXI_DATA_WIDTH/8)-1:0] mem0_wstrb,
+    output wire [(AXI_DATA_WIDTH/8)-1:0] mem0_wstrb,
     input  wire [AXI_DATA_WIDTH-1:0]    mem0_rdata,
 
     output reg                          mem1_en,
@@ -65,7 +69,7 @@ module SPU_VPU_Stream8 #(
     output reg  [1:0]                   mem1_region,
     output reg  [31:0]                  mem1_index,
     output reg  [AXI_DATA_WIDTH-1:0]    mem1_wdata,
-    output reg  [(AXI_DATA_WIDTH/8)-1:0] mem1_wstrb,
+    output wire [(AXI_DATA_WIDTH/8)-1:0] mem1_wstrb,
     input  wire [AXI_DATA_WIDTH-1:0]    mem1_rdata,
 
     output reg                          mem3_scratch_en,
@@ -99,6 +103,7 @@ module SPU_VPU_Stream8 #(
     localparam integer SCALE32_PER_WORD = AXI_DATA_WIDTH/32;
     localparam integer SCALE16_PER_WORD = AXI_DATA_WIDTH/16;
     localparam integer P3_BANK_WORD_DEPTH = WORD_DEPTH/2;
+    localparam integer WORD_INDEX_WIDTH = $clog2(WORD_DEPTH);
     localparam [31:0] P2_ENTRY_DEPTH = WORD_DEPTH*SCALE32_PER_WORD;
     localparam [31:0] P3_ENTRY_DEPTH = P3_BANK_WORD_DEPTH*SCALE16_PER_WORD;
 
@@ -108,9 +113,7 @@ module SPU_VPU_Stream8 #(
 
     localparam [2:0] PF_IDLE     = 3'd0;
     localparam [2:0] PF_READ     = 3'd1;
-    localparam [2:0] PF_CAPTURE  = 3'd2;
     localparam [2:0] PF_READY    = 3'd3;
-    localparam [2:0] PF_RESPONSE = 3'd4;
     localparam [2:0] PF_CHECK    = 3'd5;
     localparam [2:0] PF_TAG      = 3'd6;
 
@@ -118,72 +121,46 @@ module SPU_VPU_Stream8 #(
     reg [1:0] pair_idx_r;
     reg [7:0] lane_valid_r;
     reg [15:0] row_r [0:7];
-    reg signed [63:0] final_q16_r [0:7];
-    reg [15:0] block_r;
-    reg [15:0] group_blocks_r;
     reg last_block_r;
-    reg clear_accum_r;
-    reg [31:0] job_id_r;
-    reg bank_r;
     reg p3_r;
     reg p3_done_seen_r;
 
-    reg write_req_valid_r;
-    reg write_req_lane0_valid_r;
-    reg write_req_lane1_valid_r;
-    reg [2:0] write_req_lane0_dest_r;
-    reg [2:0] write_req_lane1_dest_r;
-    reg [15:0] write_req_lane0_row_r;
-    reg [15:0] write_req_lane1_row_r;
-
     reg [2:0] prefetch_state_r;
+    // PARAM pair of the current read request; the request is valid when
+    // prefetch_req_valid_r is set.  The response pair follows it by one clock.
     reg [1:0] prefetch_pair_idx_r;
+    reg prefetch_req_valid_r;
+    reg [1:0] prefetch_rsp_pair_r;
+    reg prefetch_rsp_valid_r;
     reg [7:0] prefetch_lane_valid_r;
     reg [7:0] prefetch_cache_lane_hit_r;
+    reg prefetch_scratch_hit_r;
     reg signed [31:0] prefetch_raw_r [0:7];
     reg [15:0] prefetch_row_r [0:7];
-    reg [31:0] prefetch_scale_word_index_r [0:7];
+    reg [WORD_INDEX_WIDTH-1:0] prefetch_scale_word_index_r [0:7];
+    // Halfword position of the weight scale inside its PARAM word.
     reg [2:0] prefetch_scale_lane_r [0:7];
     reg [15:0] prefetch_act_scale_r [0:7];
     reg [15:0] prefetch_weight_scale_r [0:7];
-    reg [15:0] prefetch_block_r;
-    reg [15:0] prefetch_group_blocks_r;
+    reg [2:0] prefetch_block_r;
     reg prefetch_last_block_r;
     reg prefetch_clear_accum_r;
     reg [31:0] prefetch_job_id_r;
-    reg prefetch_bank_r;
     reg prefetch_p3_r;
-    reg [31:0] prefetch_scratch_word_index_r;
-    reg prefetch_scratch_hit_r;
-
-    reg prefetch_req_valid_r;
-    reg prefetch_req_lane0_valid_r;
-    reg prefetch_req_lane1_valid_r;
-    reg [2:0] prefetch_req_lane0_dest_r;
-    reg [2:0] prefetch_req_lane1_dest_r;
-    reg [31:0] prefetch_req_lane0_word_index_r;
-    reg [31:0] prefetch_req_lane1_word_index_r;
-    reg prefetch_req_last_r;
-
-    reg prefetch_rsp_valid_r;
-    reg prefetch_rsp_lane0_valid_r;
-    reg prefetch_rsp_lane1_valid_r;
-    reg [2:0] prefetch_rsp_lane0_dest_r;
-    reg [2:0] prefetch_rsp_lane1_dest_r;
-    reg prefetch_rsp_last_r;
+    reg [WORD_INDEX_WIDTH-1:0] prefetch_scratch_word_index_r;
 
     // Per-lane PARAM word cache, shared by P2 and P3.  Tagging with job_id as
     // well as the word index prevents a later job that rewrites SPU_PARAM from
     // consuming a word retained by an earlier job.
     reg [7:0] p2_scale_cache_valid_r;
     reg [31:0] p2_scale_cache_job_r [0:7];
-    reg [31:0] p2_scale_cache_word_index_r [0:7];
+    reg [WORD_INDEX_WIDTH-1:0] p2_scale_cache_word_index_r [0:7];
     reg [AXI_DATA_WIDTH-1:0] p2_scale_cache_word_r [0:7];
 
     // One SCRATCH word holds the P3 activation scales of eight blocks.
     reg scratch_cache_valid_r;
     reg [31:0] scratch_cache_job_r;
-    reg [31:0] scratch_cache_word_index_r;
+    reg [WORD_INDEX_WIDTH-1:0] scratch_cache_word_index_r;
     reg [AXI_DATA_WIDTH-1:0] scratch_cache_word_r;
     reg split_scale_enable_d_r;
 
@@ -196,27 +173,20 @@ module SPU_VPU_Stream8 #(
     // master pointer; each copy can be placed beside the lane it selects.
     (* dont_touch = "true" *) reg [2:0] fifo_rd_ptr_data_r [0:7];
     (* dont_touch = "true" *) reg [2:0] fifo_rd_ptr_scale_r [0:7];
-    reg [7:0] fifo_lane_valid [0:7];
-    reg [8*32-1:0] fifo_lane_data [0:7];
-    reg [8*16-1:0] fifo_lane_row [0:7];
-    reg [8*32-1:0] fifo_scale_word_index [0:7];
-    // Halfword position of the weight scale inside its PARAM word.
-    reg [8*3-1:0] fifo_scale_lane [0:7];
-    reg [15:0] fifo_block [0:7];
-    reg [15:0] fifo_group_blocks [0:7];
-    reg fifo_last_block [0:7];
-    reg fifo_clear_accum [0:7];
-    reg [31:0] fifo_job_id [0:7];
-    reg fifo_bank [0:7];
-    reg fifo_p3 [0:7];
+    localparam integer FIFO_VALUE_WIDTH = 16 + 32;
+    localparam integer FIFO_SCALE_WIDTH = WORD_INDEX_WIDTH + 3;
+    localparam integer FIFO_META_WIDTH  = 8 + 1 + 1 + 32 + 1 + 3 + WORD_INDEX_WIDTH;
+    (* ram_style = "distributed" *) reg [FIFO_META_WIDTH-1:0] fifo_meta [0:7];
+    wire [8*FIFO_VALUE_WIDTH-1:0] fifo_value_out;
+    wire [8*FIFO_SCALE_WIDTH-1:0] fifo_scale_out;
+    wire [FIFO_META_WIDTH-1:0]    fifo_meta_out = fifo_meta[fifo_rd_ptr_r];
 
     wire [7:0] accum_busy;
     wire [7:0] accum_entry_done;
-    wire [7:0] accum_out_valid;
-    wire [8*16-1:0] accum_out_row_bus;
+    // Each lane holds its last final value until its next final entry, so the
+    // four-clock SPU_OUT write sequence reads it directly.
     wire [8*64-1:0] accum_out_q16_bus;
     wire [7:0] accum_error;
-    wire [8*4-1:0] accum_error_code_bus;
 
     function [3:0] popcount8;
         input [7:0] v;
@@ -294,7 +264,6 @@ module SPU_VPU_Stream8 #(
                              ((state_r == S_IDLE) ||
                               ((state_r == S_WAIT) && !last_block_r) ||
                               ((state_r == S_WRITE) && (pair_idx_r == 2'd3)));
-    wire fifo_pop = fifo_prefetch_pop;
 
     // At full occupancy, a pop frees space for acceptance on the next cycle.
     // Avoid the wide prefetch/launch lookahead on the upstream ready path.
@@ -310,6 +279,29 @@ module SPU_VPU_Stream8 #(
     wire stream_engine_idle = (state_r == S_IDLE) && fifo_empty && prefetch_empty;
     wire p3_release_w = p3_bank_lock_valid && p3_done_seen_r && stream_engine_idle;
     wire prefetch_mem_available = (state_r != S_WRITE);
+
+    // PARAM read sequence: pair 0 leaves PF_CHECK on a miss, pairs 1-3 follow
+    // in PF_READ.
+    wire read_first = (prefetch_state_r == PF_CHECK) && !prefetch_scale_cache_hit;
+    wire read_active = (prefetch_state_r == PF_READ) && prefetch_mem_available;
+    wire read_done = read_active && prefetch_rsp_valid_r &&
+                     (prefetch_rsp_pair_r == 2'd3);
+    wire read_next = read_active && !read_done && prefetch_req_valid_r &&
+                     (prefetch_pair_idx_r != 2'd3);
+    wire [1:0] read_pair = (prefetch_state_r == PF_READ) ?
+                           (prefetch_pair_idx_r + 2'd1) : 2'd0;
+    wire cache_fill = read_active && prefetch_rsp_valid_r;
+
+    // SPU_OUT write sequence: pair 0 leaves S_WAIT with the last block, pairs
+    // 1-3 follow in S_WRITE.  A write owns both memory ports.
+    wire write_first = (state_r == S_WAIT) && all_accum_done && last_block_r;
+    wire write_issue = write_first ||
+                       ((state_r == S_WRITE) && (pair_idx_r != 2'd3));
+    wire [1:0] write_pair = (state_r == S_WRITE) ? (pair_idx_r + 2'd1) : 2'd0;
+
+    // One SPU_OUT entry: {row result Q16.16 (64 bits), row (16 bits)}.
+    assign mem0_wstrb = 16'h03ff;
+    assign mem1_wstrb = 16'h03ff;
 
     assign stream_status[0] = stream_engine_idle;
     assign stream_status[1] = stream_engine_idle;
@@ -349,31 +341,128 @@ module SPU_VPU_Stream8 #(
                 .clear_accum(prefetch_clear_accum_r),
                 .last_block(prefetch_last_block_r),
                 .busy(accum_busy[gi]), .entry_done(accum_entry_done[gi]),
-                .out_valid(accum_out_valid[gi]),
-                .out_row_id(accum_out_row_bus[16*gi +: 16]),
+                .out_valid(), .out_row_id(),
                 .out_accum_q16(accum_out_q16_bus[64*gi +: 64]),
-                .error(accum_error[gi]),
-                .error_code(accum_error_code_bus[4*gi +: 4])
+                .error(accum_error[gi]), .error_code()
             );
         end
     endgenerate
 
+    // -------------------------------------------------------------------------
+    // FIFO storage
+    // -------------------------------------------------------------------------
+    // Ghi vào ô đuôi FIFO đang trống; gói lỗi không được công bố.
+    // Chỉ fifo_push mới cập nhật con trỏ và số lượng phần tử hợp lệ.
+    wire [WORD_INDEX_WIDTH-1:0] vpu_bank_base =
+        (split_scale_enable && vpu_bank) ? P3_BANK_WORD_DEPTH : 0;
+    generate
+        for (gi = 0; gi < 8; gi = gi + 1) begin : GEN_FIFO_LANE
+            (* ram_style = "distributed" *) reg [FIFO_VALUE_WIDTH-1:0] value_mem [0:7];
+            (* ram_style = "distributed" *) reg [FIFO_SCALE_WIDTH-1:0] scale_mem [0:7];
+            wire [31:0] scale_index = vpu_lane_scale_index[32*gi +: 32];
+            wire [WORD_INDEX_WIDTH-1:0] word_index =
+                split_scale_enable ? (scale_index >> 3) : (scale_index >> 2);
+            wire [2:0] halfword = split_scale_enable ? scale_index[2:0] :
+                                                       {scale_index[1:0], 1'b1};
+            always @(posedge clk) begin
+                if (vpu_fire) begin
+                    value_mem[fifo_wr_ptr_r] <= {vpu_lane_row[16*gi +: 16],
+                                                 vpu_lane_data[32*gi +: 32]};
+                    scale_mem[fifo_wr_ptr_r] <= {vpu_bank_base + word_index, halfword};
+                end
+            end
+            assign fifo_value_out[FIFO_VALUE_WIDTH*gi +: FIFO_VALUE_WIDTH] =
+                value_mem[fifo_rd_ptr_data_r[gi]];
+            assign fifo_scale_out[FIFO_SCALE_WIDTH*gi +: FIFO_SCALE_WIDTH] =
+                scale_mem[fifo_rd_ptr_scale_r[gi]];
+        end
+    endgenerate
+
+    // SCRATCH word of this block's activation scale; used by P3 entries only.
+    wire [WORD_INDEX_WIDTH-1:0] vpu_scratch_word_index =
+        vpu_bank_base + (vpu_block >> 3);
+    always @(posedge clk) begin
+        if (vpu_fire)
+            fifo_meta[fifo_wr_ptr_r] <= {vpu_lane_valid, vpu_last_block,
+                                         vpu_clear_accum, vpu_job_id,
+                                         split_scale_enable, vpu_block[2:0],
+                                         vpu_scratch_word_index};
+    end
+
+    // -------------------------------------------------------------------------
+    // Data registers, no reset
+    // -------------------------------------------------------------------------
     integer i;
-    integer fi;
-    reg [3:0] write_count;
+    always @(posedge clk) begin
+        // A pop may fill an empty look-ahead slot or replace a slot that is
+        // being launched this cycle.  The accumulators and row_r then still
+        // take the old bundle, so launch plus refill preserves FIFO order.
+        if (fifo_prefetch_pop) begin
+            for (i = 0; i < 8; i = i + 1) begin
+                {prefetch_row_r[i], prefetch_raw_r[i]} <=
+                    fifo_value_out[FIFO_VALUE_WIDTH*i +: FIFO_VALUE_WIDTH];
+                {prefetch_scale_word_index_r[i], prefetch_scale_lane_r[i]} <=
+                    fifo_scale_out[FIFO_SCALE_WIDTH*i +: FIFO_SCALE_WIDTH];
+            end
+            {prefetch_last_block_r, prefetch_clear_accum_r, prefetch_job_id_r,
+             prefetch_p3_r, prefetch_block_r, prefetch_scratch_word_index_r} <=
+                fifo_meta_out[FIFO_META_WIDTH-9:0];
+        end
+
+        if (prefetch_launch)
+            for (i = 0; i < 8; i = i + 1)
+                row_r[i] <= prefetch_row_r[i];
+
+        for (i = 0; i < 8; i = i + 1) begin
+            // Even lanes are read on port 0, odd lanes on port 1.
+            if (cache_fill && prefetch_lane_valid_r[i] &&
+                (prefetch_rsp_pair_r == i[2:1])) begin
+                p2_scale_cache_job_r[i] <= prefetch_job_id_r;
+                p2_scale_cache_word_index_r[i] <= prefetch_scale_word_index_r[i];
+                p2_scale_cache_word_r[i] <= i[0] ? mem1_rdata : mem0_rdata;
+            end
+
+            // PF_CHECK uses the selected scales.  They stay stable in PF_READY,
+            // because the slot and the cached words do not change there.
+            prefetch_weight_scale_r[i] <=
+                p2_scale_cache_word_r[i][16*prefetch_scale_lane_r[i] +: 16];
+            prefetch_act_scale_r[i] <= prefetch_p3_r ?
+                scratch_cache_word_r[16*prefetch_block_r +: 16] :
+                p2_scale_cache_word_r[i][16*{prefetch_scale_lane_r[i][2:1],1'b0} +: 16];
+        end
+
+        // SCRATCH is requested together with PARAM pair 0.
+        if (cache_fill && prefetch_p3_r && (prefetch_rsp_pair_r == 2'd0)) begin
+            scratch_cache_job_r <= prefetch_job_id_r;
+            scratch_cache_word_index_r <= prefetch_scratch_word_index_r;
+            scratch_cache_word_r <= mem3_scratch_rdata;
+        end
+
+        mem0_index <= write_issue ? {16'd0, row_r[{write_pair,1'b0}]} :
+                                    prefetch_scale_word_index_r[{read_pair,1'b0}];
+        mem1_index <= write_issue ? {16'd0, row_r[{write_pair,1'b1}]} :
+                                    prefetch_scale_word_index_r[{read_pair,1'b1}];
+        mem3_scratch_index <= prefetch_scratch_word_index_r;
+        mem0_wdata <= {{(AXI_DATA_WIDTH-80){1'b0}},
+                       accum_out_q16_bus[64*{write_pair,1'b0} +: 64],
+                       row_r[{write_pair,1'b0}]};
+        mem1_wdata <= {{(AXI_DATA_WIDTH-80){1'b0}},
+                       accum_out_q16_bus[64*{write_pair,1'b1} +: 64],
+                       row_r[{write_pair,1'b1}]};
+    end
+
+    // -------------------------------------------------------------------------
+    // Control, counters and status
+    // -------------------------------------------------------------------------
+    integer ci;
     always @(posedge clk) begin
         if (!resetn || soft_reset) begin
             state_r <= S_IDLE;
             pair_idx_r <= 2'd0;
             lane_valid_r <= 8'd0;
-            block_r <= 16'd0; group_blocks_r <= 16'd0;
-            last_block_r <= 1'b0; clear_accum_r <= 1'b0;
-            job_id_r <= 32'd0; bank_r <= 1'b0; p3_r <= 1'b0;
+            last_block_r <= 1'b0;
+            p3_r <= 1'b0;
             p3_done_seen_r <= 1'b0;
-            write_req_valid_r <= 1'b0;
-            write_req_lane0_valid_r <= 1'b0; write_req_lane1_valid_r <= 1'b0;
-            write_req_lane0_dest_r <= 3'd0; write_req_lane1_dest_r <= 3'd0;
-            write_req_lane0_row_r <= 16'd0; write_req_lane1_row_r <= 16'd0;
             p3_bank_lock_valid <= 1'b0; p3_bank_lock <= 1'b0;
             stream_count <= 32'd0; stream_done_count <= 32'd0;
             stream_drop_count <= 32'd0; stream_out_count <= 32'd0;
@@ -386,102 +475,42 @@ module SPU_VPU_Stream8 #(
             stream_final_write_count <= 32'd0;
             stream_p3_reject_count <= 32'd0;
             fifo_count_r <= 4'd0; fifo_wr_ptr_r <= 3'd0; fifo_rd_ptr_r <= 3'd0;
-            prefetch_state_r <= PF_IDLE; prefetch_pair_idx_r <= 2'd0;
+            for (ci = 0; ci < 8; ci = ci + 1) begin
+                fifo_rd_ptr_data_r[ci] <= 3'd0;
+                fifo_rd_ptr_scale_r[ci] <= 3'd0;
+            end
+            prefetch_state_r <= PF_IDLE;
+            prefetch_pair_idx_r <= 2'd0;
+            prefetch_req_valid_r <= 1'b0;
+            prefetch_rsp_pair_r <= 2'd0;
+            prefetch_rsp_valid_r <= 1'b0;
             prefetch_lane_valid_r <= 8'd0;
             prefetch_cache_lane_hit_r <= 8'd0;
-            prefetch_block_r <= 16'd0; prefetch_group_blocks_r <= 16'd0;
-            prefetch_last_block_r <= 1'b0; prefetch_clear_accum_r <= 1'b0;
-            prefetch_job_id_r <= 32'd0; prefetch_bank_r <= 1'b0;
-            prefetch_p3_r <= 1'b0; prefetch_scratch_word_index_r <= 32'd0;
             prefetch_scratch_hit_r <= 1'b0;
-            prefetch_req_valid_r <= 1'b0;
-            prefetch_req_lane0_valid_r <= 1'b0; prefetch_req_lane1_valid_r <= 1'b0;
-            prefetch_req_lane0_dest_r <= 3'd0; prefetch_req_lane1_dest_r <= 3'd0;
-            prefetch_req_lane0_word_index_r <= 32'd0;
-            prefetch_req_lane1_word_index_r <= 32'd0;
-            prefetch_req_last_r <= 1'b0;
-            prefetch_rsp_valid_r <= 1'b0;
-            prefetch_rsp_lane0_valid_r <= 1'b0; prefetch_rsp_lane1_valid_r <= 1'b0;
-            prefetch_rsp_lane0_dest_r <= 3'd0; prefetch_rsp_lane1_dest_r <= 3'd0;
-            prefetch_rsp_last_r <= 1'b0;
             p2_scale_cache_valid_r <= 8'd0;
-            scratch_cache_valid_r <= 1'b0; scratch_cache_job_r <= 32'd0;
-            scratch_cache_word_index_r <= 32'd0;
-            scratch_cache_word_r <= {AXI_DATA_WIDTH{1'b0}};
+            scratch_cache_valid_r <= 1'b0;
             split_scale_enable_d_r <= 1'b0;
             mem0_en <= 1'b0; mem0_we <= 1'b0; mem0_region <= REGION_PARAM;
-            mem0_index <= 32'd0; mem0_wdata <= {AXI_DATA_WIDTH{1'b0}};
-            mem0_wstrb <= {(AXI_DATA_WIDTH/8){1'b0}};
             mem1_en <= 1'b0; mem1_we <= 1'b0; mem1_region <= REGION_PARAM;
-            mem1_index <= 32'd0; mem1_wdata <= {AXI_DATA_WIDTH{1'b0}};
-            mem1_wstrb <= {(AXI_DATA_WIDTH/8){1'b0}};
-            mem3_scratch_en <= 1'b0; mem3_scratch_index <= 32'd0;
-            write_count <= 4'd0;
-            for (i = 0; i < 8; i = i + 1) begin
-                fifo_rd_ptr_data_r[i] <= 3'd0;
-                fifo_rd_ptr_scale_r[i] <= 3'd0;
-                row_r[i] <= 16'd0;
-                final_q16_r[i] <= 64'sd0;
-                prefetch_raw_r[i] <= 32'sd0; prefetch_row_r[i] <= 16'd0;
-                prefetch_scale_word_index_r[i] <= 32'd0;
-                prefetch_scale_lane_r[i] <= 3'd0;
-                prefetch_act_scale_r[i] <= 16'd0;
-                prefetch_weight_scale_r[i] <= 16'd0;
-                p2_scale_cache_job_r[i] <= 32'd0;
-                p2_scale_cache_word_index_r[i] <= 32'd0;
-                p2_scale_cache_word_r[i] <= {AXI_DATA_WIDTH{1'b0}};
-            end
-            for (fi = 0; fi < 8; fi = fi + 1) begin
-                fifo_lane_valid[fi] <= 8'd0;
-                fifo_lane_data[fi] <= {8*32{1'b0}};
-                fifo_lane_row[fi] <= {8*16{1'b0}};
-                fifo_scale_word_index[fi] <= {8*32{1'b0}};
-                fifo_scale_lane[fi] <= {8*3{1'b0}};
-                fifo_block[fi] <= 16'd0; fifo_group_blocks[fi] <= 16'd0;
-                fifo_last_block[fi] <= 1'b0; fifo_clear_accum[fi] <= 1'b0;
-                fifo_job_id[fi] <= 32'd0; fifo_bank[fi] <= 1'b0; fifo_p3[fi] <= 1'b0;
-            end
+            mem3_scratch_en <= 1'b0;
         end else begin
             split_scale_enable_d_r <= split_scale_enable;
-            mem0_en <= 1'b0; mem0_we <= 1'b0; mem0_region <= REGION_PARAM;
-            mem0_index <= 32'd0; mem0_wdata <= {AXI_DATA_WIDTH{1'b0}};
-            mem0_wstrb <= {(AXI_DATA_WIDTH/8){1'b0}};
-            mem1_en <= 1'b0; mem1_we <= 1'b0; mem1_region <= REGION_PARAM;
-            mem1_index <= 32'd0; mem1_wdata <= {AXI_DATA_WIDTH{1'b0}};
-            mem1_wstrb <= {(AXI_DATA_WIDTH/8){1'b0}};
-            mem3_scratch_en <= 1'b0; mem3_scratch_index <= 32'd0;
+
+            mem0_en <= write_issue ? lane_valid_r[{write_pair,1'b0}] :
+                       ((read_first || read_next) && prefetch_lane_valid_r[{read_pair,1'b0}]);
+            mem1_en <= write_issue ? lane_valid_r[{write_pair,1'b1}] :
+                       ((read_first || read_next) && prefetch_lane_valid_r[{read_pair,1'b1}]);
+            mem0_we <= write_issue && lane_valid_r[{write_pair,1'b0}];
+            mem1_we <= write_issue && lane_valid_r[{write_pair,1'b1}];
+            mem0_region <= write_issue ? REGION_OUT : REGION_PARAM;
+            mem1_region <= write_issue ? REGION_OUT : REGION_PARAM;
+            mem3_scratch_en <= read_first && prefetch_p3_r;
 
             if (vpu_valid && !vpu_ready)
                 stream_raw_stall_cycles <= stream_raw_stall_cycles + 32'd1;
             if (vpu_done) begin
                 stream_done_count <= stream_done_count + 32'd1;
                 if (p3_bank_lock_valid) p3_done_seen_r <= 1'b1;
-            end
-
-            // Ghi vào ô đuôi FIFO đang trống; gói lỗi không được công bố.
-            // Chỉ fifo_push mới cập nhật con trỏ và số lượng phần tử hợp lệ.
-            if (vpu_fire) begin
-                fifo_lane_valid[fifo_wr_ptr_r] <= vpu_lane_valid;
-                fifo_lane_data[fifo_wr_ptr_r] <= vpu_lane_data;
-                fifo_lane_row[fifo_wr_ptr_r] <= vpu_lane_row;
-                for (i = 0; i < 8; i = i + 1) begin
-                    fifo_scale_word_index[fifo_wr_ptr_r][32*i +: 32] <=
-                        split_scale_enable ?
-                            ((vpu_bank ? P3_BANK_WORD_DEPTH : 32'd0) +
-                             (vpu_lane_scale_index[32*i +: 32] >> 3)) :
-                            (vpu_lane_scale_index[32*i +: 32] >> 2);
-                    fifo_scale_lane[fifo_wr_ptr_r][3*i +: 3] <=
-                        split_scale_enable ?
-                            vpu_lane_scale_index[32*i + 2 -: 3] :
-                            {vpu_lane_scale_index[32*i + 1 -: 2], 1'b1};
-                end
-                fifo_block[fifo_wr_ptr_r] <= vpu_block;
-                fifo_group_blocks[fifo_wr_ptr_r] <= vpu_group_blocks;
-                fifo_last_block[fifo_wr_ptr_r] <= vpu_last_block;
-                fifo_clear_accum[fifo_wr_ptr_r] <= vpu_clear_accum;
-                fifo_job_id[fifo_wr_ptr_r] <= vpu_job_id;
-                fifo_bank[fifo_wr_ptr_r] <= vpu_bank;
-                fifo_p3[fifo_wr_ptr_r] <= split_scale_enable;
             end
 
             if (vpu_fire && !bundle_index_ok) begin
@@ -497,7 +526,7 @@ module SPU_VPU_Stream8 #(
                                      vpu_block[13:0],vpu_lane_row[16*tail_lane +: 16]};
                 stream_last_job <= vpu_job_id;
                 stream_last_bank <= {31'd0,vpu_bank};
-                if (!fifo_pop &&
+                if (!fifo_prefetch_pop &&
                     (stream_fifo_high_water < {28'd0,(fifo_count_r + 4'd1)}))
                     stream_fifo_high_water <= {28'd0,(fifo_count_r + 4'd1)};
                 if (split_scale_enable && !p3_bank_lock_valid) begin
@@ -506,64 +535,29 @@ module SPU_VPU_Stream8 #(
                 end
             end
 
-            case ({fifo_push, fifo_pop})
+            case ({fifo_push, fifo_prefetch_pop})
                 2'b10: fifo_count_r <= fifo_count_r + 4'd1;
                 2'b01: fifo_count_r <= fifo_count_r - 4'd1;
                 default: fifo_count_r <= fifo_count_r;
             endcase
-            if (fifo_pop) begin
-                fifo_rd_ptr_r <= fifo_rd_ptr_r + 3'd1;
-                for (i = 0; i < 8; i = i + 1) begin
-                    fifo_rd_ptr_data_r[i] <= fifo_rd_ptr_data_r[i] + 3'd1;
-                    fifo_rd_ptr_scale_r[i] <= fifo_rd_ptr_scale_r[i] + 3'd1;
-                end
-            end
-
-            // A pop may fill an empty prefetch slot or replace a slot that is
-            // being launched this cycle. RHS values still refer to the old
-            // prefetch bundle, so simultaneous launch/refill preserves FIFO order.
             if (fifo_prefetch_pop) begin
-                prefetch_lane_valid_r <= fifo_lane_valid[fifo_rd_ptr_r];
-                for (i = 0; i < 8; i = i + 1) begin
-                    prefetch_raw_r[i] <= fifo_lane_data[fifo_rd_ptr_data_r[i]][32*i +: 32];
-                    prefetch_row_r[i] <= fifo_lane_row[fifo_rd_ptr_data_r[i]][16*i +: 16];
-                    prefetch_scale_word_index_r[i] <=
-                        fifo_scale_word_index[fifo_rd_ptr_scale_r[i]][32*i +: 32];
-                    prefetch_scale_lane_r[i] <= fifo_scale_lane[fifo_rd_ptr_scale_r[i]][3*i +: 3];
+                fifo_rd_ptr_r <= fifo_rd_ptr_r + 3'd1;
+                for (ci = 0; ci < 8; ci = ci + 1) begin
+                    fifo_rd_ptr_data_r[ci] <= fifo_rd_ptr_data_r[ci] + 3'd1;
+                    fifo_rd_ptr_scale_r[ci] <= fifo_rd_ptr_scale_r[ci] + 3'd1;
                 end
-                prefetch_block_r <= fifo_block[fifo_rd_ptr_r];
-                prefetch_group_blocks_r <= fifo_group_blocks[fifo_rd_ptr_r];
-                prefetch_last_block_r <= fifo_last_block[fifo_rd_ptr_r];
-                prefetch_clear_accum_r <= fifo_clear_accum[fifo_rd_ptr_r];
-                prefetch_job_id_r <= fifo_job_id[fifo_rd_ptr_r];
-                prefetch_bank_r <= fifo_bank[fifo_rd_ptr_r];
-                prefetch_p3_r <= fifo_p3[fifo_rd_ptr_r];
-                prefetch_scratch_word_index_r <=
-                    (fifo_bank[fifo_rd_ptr_r] ? P3_BANK_WORD_DEPTH : 32'd0) +
-                    ({16'd0,fifo_block[fifo_rd_ptr_r]} >> 3);
-                prefetch_pair_idx_r <= 2'd0;
-
-                prefetch_req_valid_r <= 1'b0;
-                prefetch_req_lane0_valid_r <= 1'b0;
-                prefetch_req_lane1_valid_r <= 1'b0;
-                prefetch_req_last_r <= 1'b0;
-                prefetch_rsp_valid_r <= 1'b0;
-                prefetch_rsp_lane0_valid_r <= 1'b0;
-                prefetch_rsp_lane1_valid_r <= 1'b0;
-                prefetch_rsp_last_r <= 1'b0;
-                prefetch_state_r <= PF_TAG;
+                prefetch_lane_valid_r <= fifo_meta_out[FIFO_META_WIDTH-1 -: 8];
             end
 
             case (prefetch_state_r)
                 PF_TAG: begin
-                    for (i = 0; i < 8; i = i + 1) begin
-                        prefetch_cache_lane_hit_r[i] <=
-                            !prefetch_lane_valid_r[i] ||
-                            (p2_scale_cache_valid_r[i] &&
-                             (p2_scale_cache_job_r[i] == prefetch_job_id_r) &&
-                             (p2_scale_cache_word_index_r[i] ==
-                              prefetch_scale_word_index_r[i]));
-                    end
+                    for (ci = 0; ci < 8; ci = ci + 1)
+                        prefetch_cache_lane_hit_r[ci] <=
+                            !prefetch_lane_valid_r[ci] ||
+                            (p2_scale_cache_valid_r[ci] &&
+                             (p2_scale_cache_job_r[ci] == prefetch_job_id_r) &&
+                             (p2_scale_cache_word_index_r[ci] ==
+                              prefetch_scale_word_index_r[ci]));
                     prefetch_scratch_hit_r <= !prefetch_p3_r ||
                         (scratch_cache_valid_r &&
                          (scratch_cache_job_r == prefetch_job_id_r) &&
@@ -572,129 +566,31 @@ module SPU_VPU_Stream8 #(
                 end
 
                 PF_CHECK: begin
-                    // Select the scales from the cached words independently of the
-                    // tag result.  On a miss the values are replaced when
-                    // PF_READ returns here with every word cached.
-                    for (i = 0; i < 8; i = i + 1) begin
-                        if (prefetch_lane_valid_r[i]) begin
-                            prefetch_weight_scale_r[i] <=
-                                p2_scale_cache_word_r[i]
-                                    [16*prefetch_scale_lane_r[i] +: 16];
-                            prefetch_act_scale_r[i] <= prefetch_p3_r ?
-                                scratch_cache_word_r[16*prefetch_block_r[2:0] +: 16] :
-                                p2_scale_cache_word_r[i]
-                                    [16*{prefetch_scale_lane_r[i][2:1],1'b0} +: 16];
-                        end
-                    end
-                    if (prefetch_scale_cache_hit) begin
-                        prefetch_state_r <= PF_READY;
-                    end else begin
-                        // Cache miss: begin the retained registered
-                        // two-port PARAM RAM prefetch sequence.
-                        prefetch_req_valid_r <= 1'b1;
-                        prefetch_req_lane0_valid_r <= prefetch_lane_valid_r[0];
-                        prefetch_req_lane1_valid_r <= prefetch_lane_valid_r[1];
-                        prefetch_req_lane0_dest_r <= 3'd0;
-                        prefetch_req_lane1_dest_r <= 3'd1;
-                        prefetch_req_lane0_word_index_r <= prefetch_scale_word_index_r[0];
-                        prefetch_req_lane1_word_index_r <= prefetch_scale_word_index_r[1];
-                        prefetch_req_last_r <= 1'b0;
-                        mem0_en <= prefetch_lane_valid_r[0];
-                        mem0_we <= 1'b0; mem0_region <= REGION_PARAM;
-                        mem0_index <= prefetch_scale_word_index_r[0];
-                        mem1_en <= prefetch_lane_valid_r[1];
-                        mem1_we <= 1'b0; mem1_region <= REGION_PARAM;
-                        mem1_index <= prefetch_scale_word_index_r[1];
-                        mem3_scratch_en <= prefetch_p3_r;
-                        mem3_scratch_index <= prefetch_p3_r ?
-                                              prefetch_scratch_word_index_r : 32'd0;
-                        prefetch_state_r <= PF_READ;
-                    end
+                    prefetch_req_valid_r <= read_first;
+                    prefetch_state_r <= read_first ? PF_READ : PF_READY;
                 end
 
-                PF_READ: begin
-                    if (prefetch_mem_available) begin
-                        if (prefetch_rsp_valid_r && prefetch_rsp_lane0_valid_r) begin
-                            p2_scale_cache_valid_r[prefetch_rsp_lane0_dest_r] <= 1'b1;
-                            p2_scale_cache_job_r[prefetch_rsp_lane0_dest_r] <=
-                                prefetch_job_id_r;
-                            p2_scale_cache_word_index_r[prefetch_rsp_lane0_dest_r] <=
-                                prefetch_scale_word_index_r[prefetch_rsp_lane0_dest_r];
-                            p2_scale_cache_word_r[prefetch_rsp_lane0_dest_r] <= mem0_rdata;
-                        end
-                        if (prefetch_rsp_valid_r && prefetch_rsp_lane1_valid_r) begin
-                            p2_scale_cache_valid_r[prefetch_rsp_lane1_dest_r] <= 1'b1;
-                            p2_scale_cache_job_r[prefetch_rsp_lane1_dest_r] <=
-                                prefetch_job_id_r;
-                            p2_scale_cache_word_index_r[prefetch_rsp_lane1_dest_r] <=
-                                prefetch_scale_word_index_r[prefetch_rsp_lane1_dest_r];
-                            p2_scale_cache_word_r[prefetch_rsp_lane1_dest_r] <= mem1_rdata;
-                        end
-
-                        // SCRATCH was requested together with PARAM pair 0.
-                        if (prefetch_rsp_valid_r && prefetch_p3_r &&
-                            (prefetch_rsp_lane0_dest_r == 3'd0)) begin
+                PF_READ: if (read_active) begin
+                    if (cache_fill) begin
+                        for (ci = 0; ci < 8; ci = ci + 1)
+                            if (prefetch_lane_valid_r[ci] &&
+                                (prefetch_rsp_pair_r == ci[2:1]))
+                                p2_scale_cache_valid_r[ci] <= 1'b1;
+                        if (prefetch_p3_r && (prefetch_rsp_pair_r == 2'd0))
                             scratch_cache_valid_r <= 1'b1;
-                            scratch_cache_job_r <= prefetch_job_id_r;
-                            scratch_cache_word_index_r <= prefetch_scratch_word_index_r;
-                            scratch_cache_word_r <= mem3_scratch_rdata;
-                        end
+                    end
 
-                        if (prefetch_rsp_valid_r && prefetch_rsp_last_r) begin
-                            prefetch_req_valid_r <= 1'b0;
-                            prefetch_req_lane0_valid_r <= 1'b0;
-                            prefetch_req_lane1_valid_r <= 1'b0;
-                            prefetch_req_last_r <= 1'b0;
-                            prefetch_rsp_valid_r <= 1'b0;
-                            prefetch_rsp_lane0_valid_r <= 1'b0;
-                            prefetch_rsp_lane1_valid_r <= 1'b0;
-                            prefetch_rsp_last_r <= 1'b0;
-                            prefetch_pair_idx_r <= 2'd0;
-                            // Every valid lane is cached now; select from there.
-                            prefetch_cache_lane_hit_r <= 8'hff;
-                            prefetch_scratch_hit_r <= 1'b1;
-                            prefetch_state_r <= PF_CHECK;
-                        end else begin
-                            prefetch_rsp_valid_r <= prefetch_req_valid_r;
-                            prefetch_rsp_lane0_valid_r <= prefetch_req_lane0_valid_r;
-                            prefetch_rsp_lane1_valid_r <= prefetch_req_lane1_valid_r;
-                            prefetch_rsp_lane0_dest_r <= prefetch_req_lane0_dest_r;
-                            prefetch_rsp_lane1_dest_r <= prefetch_req_lane1_dest_r;
-                            prefetch_rsp_last_r <= prefetch_req_last_r;
-
-                            if (prefetch_req_valid_r && !prefetch_req_last_r) begin
-                                prefetch_req_lane0_valid_r <=
-                                    prefetch_lane_valid_r[{(prefetch_pair_idx_r + 2'd1),1'b0}];
-                                prefetch_req_lane1_valid_r <=
-                                    prefetch_lane_valid_r[{(prefetch_pair_idx_r + 2'd1),1'b1}];
-                                prefetch_req_lane0_dest_r <=
-                                    {(prefetch_pair_idx_r + 2'd1),1'b0};
-                                prefetch_req_lane1_dest_r <=
-                                    {(prefetch_pair_idx_r + 2'd1),1'b1};
-                                prefetch_req_lane0_word_index_r <=
-                                    prefetch_scale_word_index_r[{(prefetch_pair_idx_r + 2'd1),1'b0}];
-                                prefetch_req_lane1_word_index_r <=
-                                    prefetch_scale_word_index_r[{(prefetch_pair_idx_r + 2'd1),1'b1}];
-                                prefetch_req_last_r <=
-                                    ((prefetch_pair_idx_r + 2'd1) == 2'd3);
-                                mem0_en <=
-                                    prefetch_lane_valid_r[{(prefetch_pair_idx_r + 2'd1),1'b0}];
-                                mem0_we <= 1'b0; mem0_region <= REGION_PARAM;
-                                mem0_index <=
-                                    prefetch_scale_word_index_r[{(prefetch_pair_idx_r + 2'd1),1'b0}];
-                                mem1_en <=
-                                    prefetch_lane_valid_r[{(prefetch_pair_idx_r + 2'd1),1'b1}];
-                                mem1_we <= 1'b0; mem1_region <= REGION_PARAM;
-                                mem1_index <=
-                                    prefetch_scale_word_index_r[{(prefetch_pair_idx_r + 2'd1),1'b1}];
-                                prefetch_pair_idx_r <= prefetch_pair_idx_r + 2'd1;
-                            end else begin
-                                prefetch_req_valid_r <= 1'b0;
-                                prefetch_req_lane0_valid_r <= 1'b0;
-                                prefetch_req_lane1_valid_r <= 1'b0;
-                                prefetch_req_last_r <= 1'b0;
-                            end
-                        end
+                    prefetch_req_valid_r <= read_next;
+                    prefetch_rsp_valid_r <= prefetch_req_valid_r && !read_done;
+                    prefetch_rsp_pair_r <= prefetch_pair_idx_r;
+                    if (read_next)
+                        prefetch_pair_idx_r <= read_pair;
+                    if (read_done) begin
+                        prefetch_pair_idx_r <= 2'd0;
+                        // Every valid lane is cached now; select from there.
+                        prefetch_cache_lane_hit_r <= 8'hff;
+                        prefetch_scratch_hit_r <= 1'b1;
+                        prefetch_state_r <= PF_CHECK;
                     end
                 end
                 default: begin end
@@ -712,128 +608,42 @@ module SPU_VPU_Stream8 #(
             end
 
             case (state_r)
-                S_IDLE: begin
-                    if (prefetch_launch) begin
-                        lane_valid_r <= prefetch_lane_valid_r;
-                        for (i = 0; i < 8; i = i + 1)
-                            row_r[i] <= prefetch_row_r[i];
-                        block_r <= prefetch_block_r;
-                        group_blocks_r <= prefetch_group_blocks_r;
-                        last_block_r <= prefetch_last_block_r;
-                        clear_accum_r <= prefetch_clear_accum_r;
-                        job_id_r <= prefetch_job_id_r;
-                        bank_r <= prefetch_bank_r;
-                        p3_r <= prefetch_p3_r;
-                        pair_idx_r <= 2'd0;
-                        if (!fifo_prefetch_pop)
-                            prefetch_state_r <= PF_IDLE;
-                        state_r <= S_WAIT;
-                    end
-                end
+                S_IDLE: state_r <= S_IDLE;
 
-                S_WAIT: begin
-                    if (all_accum_done) begin
-                        stream_entry_done_count <= stream_entry_done_count + popcount8(lane_valid_r);
-                        if (any_accum_error)
-                            stream_error_count <= stream_error_count + popcount8(accum_error & lane_valid_r);
-                        if (last_block_r) begin
-                            for (i = 0; i < 8; i = i + 1)
-                                if (lane_valid_r[i]) final_q16_r[i] <= accum_out_q16_bus[64*i +: 64];
-                            pair_idx_r <= 2'd0;
-                            write_req_valid_r <= 1'b1;
-                            write_req_lane0_valid_r <= lane_valid_r[0];
-                            write_req_lane1_valid_r <= lane_valid_r[1];
-                            write_req_lane0_dest_r <= 3'd0;
-                            write_req_lane1_dest_r <= 3'd1;
-                            write_req_lane0_row_r <= row_r[0];
-                            write_req_lane1_row_r <= row_r[1];
-                            mem0_en <= lane_valid_r[0];
-                            mem0_we <= lane_valid_r[0]; mem0_region <= REGION_OUT;
-                            mem0_index <= {16'd0,row_r[0]};
-                            mem0_wdata <= {{(AXI_DATA_WIDTH-80){1'b0}},
-                                           accum_out_q16_bus[63:0],row_r[0]};
-                            mem0_wstrb <= 16'h03ff;
-                            mem1_en <= lane_valid_r[1];
-                            mem1_we <= lane_valid_r[1]; mem1_region <= REGION_OUT;
-                            mem1_index <= {16'd0,row_r[1]};
-                            mem1_wdata <= {{(AXI_DATA_WIDTH-80){1'b0}},
-                                           accum_out_q16_bus[127:64],row_r[1]};
-                            mem1_wstrb <= 16'h03ff;
-                            state_r <= S_WRITE;
-                        end else if (prefetch_launch) begin
-                            lane_valid_r <= prefetch_lane_valid_r;
-                            for (i = 0; i < 8; i = i + 1)
-                                row_r[i] <= prefetch_row_r[i];
-                            block_r <= prefetch_block_r;
-                            group_blocks_r <= prefetch_group_blocks_r;
-                            last_block_r <= prefetch_last_block_r;
-                            clear_accum_r <= prefetch_clear_accum_r;
-                            job_id_r <= prefetch_job_id_r;
-                            bank_r <= prefetch_bank_r;
-                            p3_r <= prefetch_p3_r;
-                            pair_idx_r <= 2'd0;
-                            if (!fifo_prefetch_pop)
-                                prefetch_state_r <= PF_IDLE;
-                            state_r <= S_WAIT;
-                        end else begin
-                            state_r <= S_IDLE;
-                        end
-                    end
+                S_WAIT: if (all_accum_done) begin
+                    stream_entry_done_count <= stream_entry_done_count + popcount8(lane_valid_r);
+                    if (any_accum_error)
+                        stream_error_count <= stream_error_count + popcount8(accum_error & lane_valid_r);
+                    state_r <= last_block_r ? S_WRITE : S_IDLE;
                 end
 
                 S_WRITE: begin
-                    write_count = write_req_valid_r ?
-                                  ({3'd0,write_req_lane0_valid_r} +
-                                   {3'd0,write_req_lane1_valid_r}) : 4'd0;
-                    if (write_count != 0) begin
-                        stream_out_count <= stream_out_count + write_count;
-                        stream_final_write_count <= stream_final_write_count + write_count;
-                        if (write_req_lane1_valid_r) begin
-                            stream_last_accum_lo <= final_q16_r[write_req_lane1_dest_r][31:0];
-                            stream_last_accum_hi <= final_q16_r[write_req_lane1_dest_r][63:32];
-                        end else if (write_req_lane0_valid_r) begin
-                            stream_last_accum_lo <= final_q16_r[write_req_lane0_dest_r][31:0];
-                            stream_last_accum_hi <= final_q16_r[write_req_lane0_dest_r][63:32];
-                        end
-                    end
-                    if (pair_idx_r == 2'd3) begin
-                        pair_idx_r <= 2'd0;
-                        write_req_valid_r <= 1'b0;
-                        write_req_lane0_valid_r <= 1'b0;
-                        write_req_lane1_valid_r <= 1'b0;
+                    // The write issued on the previous edge is on the ports now.
+                    stream_out_count <= stream_out_count + {1'b0,mem0_we} + {1'b0,mem1_we};
+                    stream_final_write_count <= stream_final_write_count +
+                                                {1'b0,mem0_we} + {1'b0,mem1_we};
+                    if (mem1_we)
+                        {stream_last_accum_hi, stream_last_accum_lo} <= mem1_wdata[79:16];
+                    else if (mem0_we)
+                        {stream_last_accum_hi, stream_last_accum_lo} <= mem0_wdata[79:16];
+                    pair_idx_r <= write_pair;
+                    if (pair_idx_r == 2'd3)
                         state_r <= S_IDLE;
-                    end else begin
-                        write_req_valid_r <= 1'b1;
-                        write_req_lane0_valid_r <=
-                            lane_valid_r[{(pair_idx_r + 2'd1),1'b0}];
-                        write_req_lane1_valid_r <=
-                            lane_valid_r[{(pair_idx_r + 2'd1),1'b1}];
-                        write_req_lane0_dest_r <= {(pair_idx_r + 2'd1),1'b0};
-                        write_req_lane1_dest_r <= {(pair_idx_r + 2'd1),1'b1};
-                        write_req_lane0_row_r <= row_r[{(pair_idx_r + 2'd1),1'b0}];
-                        write_req_lane1_row_r <= row_r[{(pair_idx_r + 2'd1),1'b1}];
-                        mem0_en <= lane_valid_r[{(pair_idx_r + 2'd1),1'b0}];
-                        mem0_we <= lane_valid_r[{(pair_idx_r + 2'd1),1'b0}];
-                        mem0_region <= REGION_OUT;
-                        mem0_index <= {16'd0,row_r[{(pair_idx_r + 2'd1),1'b0}]};
-                        mem0_wdata <= {{(AXI_DATA_WIDTH-80){1'b0}},
-                                       final_q16_r[{(pair_idx_r + 2'd1),1'b0}],
-                                       row_r[{(pair_idx_r + 2'd1),1'b0}]};
-                        mem0_wstrb <= 16'h03ff;
-                        mem1_en <= lane_valid_r[{(pair_idx_r + 2'd1),1'b1}];
-                        mem1_we <= lane_valid_r[{(pair_idx_r + 2'd1),1'b1}];
-                        mem1_region <= REGION_OUT;
-                        mem1_index <= {16'd0,row_r[{(pair_idx_r + 2'd1),1'b1}]};
-                        mem1_wdata <= {{(AXI_DATA_WIDTH-80){1'b0}},
-                                       final_q16_r[{(pair_idx_r + 2'd1),1'b1}],
-                                       row_r[{(pair_idx_r + 2'd1),1'b1}]};
-                        mem1_wstrb <= 16'h03ff;
-                        pair_idx_r <= pair_idx_r + 2'd1;
-                    end
                 end
 
                 default: state_r <= S_IDLE;
             endcase
+
+            // Must stay after the S_WAIT case: a launch keeps the FSM in S_WAIT.
+            if (prefetch_launch) begin
+                lane_valid_r <= prefetch_lane_valid_r;
+                last_block_r <= prefetch_last_block_r;
+                p3_r <= prefetch_p3_r;
+                state_r <= S_WAIT;
+                prefetch_state_r <= PF_IDLE;
+            end
+            if (fifo_prefetch_pop)
+                prefetch_state_r <= PF_TAG;
         end
     end
 endmodule

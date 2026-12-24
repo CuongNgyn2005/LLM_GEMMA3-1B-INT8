@@ -61,8 +61,6 @@ endmodule
 
 module SPU_Controller #(
     parameter integer AXI_DATA_WIDTH   = 128,
-    parameter integer WORD_DEPTH       = 4096,
-    parameter integer SCALE_ACCUM_ROWS = 256,
     parameter integer MEM_LAT          = 3
 ) (
     input  wire                              clk,
@@ -77,7 +75,6 @@ module SPU_Controller #(
     input  wire [31:0]                       aux0,
     input  wire [31:0]                       aux1,
     input  wire [31:0]                       aux2,
-    input  wire [31:0]                       aux3,
 
     output wire                              busy,
     output reg                               done,
@@ -86,11 +83,7 @@ module SPU_Controller #(
 
     // SPU_IN (SPU_Local_Memory core port), read only.
     output reg                               mem_en,
-    output wire                              mem_we,
-    output wire [1:0]                        mem_region,
     output reg  [31:0]                       mem_index,
-    output wire [AXI_DATA_WIDTH-1:0]         mem_wdata,
-    output wire [(AXI_DATA_WIDTH/8)-1:0]     mem_wstrb,
     input  wire [AXI_DATA_WIDTH-1:0]         mem_rdata,
 
     // SPU_Memory controller ports.
@@ -290,10 +283,6 @@ module SPU_Controller #(
     reg [31:0] mean_r, sv_r, rt_r;
 
     assign busy = busy_r;
-    assign mem_we = 1'b0;
-    assign mem_region = 2'd0;
-    assign mem_wdata = {AXI_DATA_WIDTH{1'b0}};
-    assign mem_wstrb = {(AXI_DATA_WIDTH/8){1'b0}};
 
     // Units are reset by resetn and by soft_reset (flushes every pipeline).
     reg ures_n;
@@ -880,10 +869,10 @@ module SPU_Controller #(
     // ------------------------------------------------------------------
     // Control FSM
     // ------------------------------------------------------------------
-    wire [15:0] hq = {3'd0, n_r[15:3]};
+    wire [15:0] hq = {3'd0, n_r[15:3]};          // n / 8 words per half row
     // rows per mode: ROPE AUX1[15:0], GEGLU 1, RMS / SOFTMAX AUX1
     wire [31:0] rows_w = (mode_r == MODE_ROPE) ? {16'd0, aux1_r[15:0]} :
-                         (mode_r == MODE_GEG)  ? 32'd1 : aux1_r;          // n / 8 words per half row
+                         (mode_r == MODE_GEG)  ? 32'd1 : aux1_r;
     wire        wr_evt = outb_we;                // one event per written word / rope half
 
     // f64(n), n in [4, 16384]

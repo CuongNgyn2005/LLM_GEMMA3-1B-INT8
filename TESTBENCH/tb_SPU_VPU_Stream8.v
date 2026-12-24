@@ -94,7 +94,12 @@ module tb_SPU_VPU_Stream8 #(parameter AUTO_FINISH = 1)(output reg completed = 0)
         .core_en(mem0_en), .core_we(mem0_we), .core_region(mem0_region), .core_index(mem0_index),
         .core_wdata(mem0_wdata), .core_wstrb(mem0_wstrb), .core_rdata(mem0_rdata),
         .core2_en(mem1_en), .core2_we(mem1_we), .core2_region(mem1_region), .core2_index(mem1_index),
-        .core2_wdata(mem1_wdata), .core2_wstrb(mem1_wstrb), .core2_rdata(mem1_rdata),
+        .core2_wdata(mem1_wdata), .core2_wstrb(mem1_wstrb),
+`ifdef KR260_BUNDLE8_ONLY
+        .param_mm_rdata(mem1_rdata),
+`else
+        .core2_rdata(mem1_rdata),
+`endif
         .core3_scratch_en(mem3_scratch_en), .core3_scratch_index(mem3_scratch_index),
         .core3_scratch_rdata(mem3_scratch_rdata),
         .stream_p3_bank_lock_valid(p3_bank_lock_valid), .stream_p3_bank_lock(p3_bank_lock),

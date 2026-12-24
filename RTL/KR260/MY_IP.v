@@ -57,6 +57,7 @@ module MY_IP #(
     parameter integer MAX_ROWS               = 256,
     parameter integer MAX_COL_BEATS          = 128,
     parameter integer MAX_GROUP_Q8_BLOCKS    = 64,
+    // Unused.  Kept only because the packaged IP declares this parameter.
     parameter integer SPU_STREAM_TEST_STALL_ENABLE = 0
 ) (
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 s00_axi_aclk CLK" *)

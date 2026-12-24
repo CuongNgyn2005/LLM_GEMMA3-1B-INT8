@@ -13,11 +13,14 @@
  * rejected; zero scale is valid and contributes zero.
  *
  * Throughput note: the exact 11x11 significand product and exponent-shift sum
- * are captured directly on the accepted start edge. The exact signed raw
- * product uses registered 16-bit-scale partial products, pair sums, and a
- * final join. This adds two clocks (steady P2 accepted-start interval five
- * clocks instead of three) without changing numerical precision or the
- * one-cycle-early non-final entry_done contract.
+ * are captured directly on the accepted start edge.  The exact signed
+ * 32x64-bit raw product is built from eight registered 16x16 products, two
+ * pair sums and a final join, so every multiply fits one DSP between two
+ * registers.  The accepted-start interval is five clocks, and entry_done of a
+ * non-final entry is raised one clock early.
+ *
+ * Reset clears the state, flags and outputs only.  The arithmetic pipeline has
+ * no reset and no enable: its operands change only on an accepted start.
  *-----------------------------------------------------------------------------
  */
 
@@ -49,10 +52,8 @@ module SPU_Q8_Scale_Accum #(
     output reg  [3:0]                        error_code
 );
 
-    // S_PRODUCT_MUL is retained as a defensive compatibility state but normal
-    // accepted entries now jump directly to S_PRODUCT_ALIGN.
+    // tb_AI_IP_top reads state_r and expects S_IDLE = 0 and S_ACCUM = 4.
     localparam [2:0] S_IDLE          = 3'd0;
-    localparam [2:0] S_PRODUCT_MUL   = 3'd1;
     localparam [2:0] S_PRODUCT_ALIGN = 3'd2;
     localparam [2:0] S_RAW_MUL       = 3'd3;
     localparam [2:0] S_ACCUM         = 3'd4;
@@ -74,12 +75,16 @@ module SPU_Q8_Scale_Accum #(
     reg [21:0] product_scale_sig_r;
     reg [6:0] product_scale_shift_r;
 
-    // Keep alignment separate from the exact, registered raw-product tree.
+    // Keep this register in fabric flip-flops.  If synthesis absorbs it into
+    // the A/B input of the multipliers below, the alignment shifter has to
+    // reach the distant DSP input in the same clock.
     (* dont_touch = "yes" *) reg [63:0] product_scale_q32_r;
-    reg signed [48:0] contribution_partial0_r;
-    reg signed [48:0] contribution_partial1_r;
-    reg signed [48:0] contribution_partial2_r;
-    reg signed [48:0] contribution_partial3_r;
+
+    // raw = raw_hi * 2^16 + raw_lo (raw_hi signed, raw_lo unsigned), times each
+    // 16-bit slice of the scale.  Splitting raw keeps each product inside one
+    // DSP; a 32-bit raw operand would cascade two DSPs in one clock.
+    (* use_dsp = "yes" *) reg signed [32:0] partial_hi_r [0:3];
+    (* use_dsp = "yes" *) reg        [31:0] partial_lo_r [0:3];
     reg signed [64:0] contribution_pair0_r;
     reg signed [64:0] contribution_pair1_r;
     reg signed [96:0] contribution_full_r;
@@ -118,8 +123,7 @@ module SPU_Q8_Scale_Accum #(
         end
     endfunction
 
-    // These are the same compact scale-product operands previously evaluated
-    // in S_PRODUCT_MUL; only the capture edge changes.
+    // Evaluated on the input ports and captured by the accepted start edge.
     (* use_dsp = "yes" *) wire [21:0] start_product_scale_sig_w =
         fp16_q32_significand(act_scale_fp16) *
         fp16_q32_significand(weight_scale_fp16);
@@ -133,28 +137,17 @@ module SPU_Q8_Scale_Accum #(
             (product_scale_sig_ext_w << (product_scale_shift_r - 7'd32)) :
             (product_scale_sig_ext_w >> (7'd32 - product_scale_shift_r));
 
-    wire signed [48:0] contribution_partial0_w =
-        $signed(raw_r) * $signed({1'b0, product_scale_q32_r[15:0]});
-    wire signed [48:0] contribution_partial1_w =
-        $signed(raw_r) * $signed({1'b0, product_scale_q32_r[31:16]});
-    wire signed [48:0] contribution_partial2_w =
-        $signed(raw_r) * $signed({1'b0, product_scale_q32_r[47:32]});
-    wire signed [48:0] contribution_partial3_w =
-        $signed(raw_r) * $signed({1'b0, product_scale_q32_r[63:48]});
-
-    // Extend before shifting: each pair retains the full signed 32x32 product.
-    wire signed [64:0] contribution_partial0_ext_w =
-        {{16{contribution_partial0_r[48]}}, contribution_partial0_r};
-    wire signed [64:0] contribution_partial1_ext_w =
-        {{16{contribution_partial1_r[48]}}, contribution_partial1_r};
-    wire signed [64:0] contribution_partial2_ext_w =
-        {{16{contribution_partial2_r[48]}}, contribution_partial2_r};
-    wire signed [64:0] contribution_partial3_ext_w =
-        {{16{contribution_partial3_r[48]}}, contribution_partial3_r};
+    // slice0 + slice1 * 2^16 (and slice2 + slice3 * 2^16).  The high product of
+    // the upper slice and the low product of the lower slice do not overlap, so
+    // each pair is one three-operand addition with no rounding or truncation.
     wire signed [64:0] contribution_pair0_w =
-        contribution_partial0_ext_w + (contribution_partial1_ext_w <<< 16);
+        $signed({partial_hi_r[1], partial_lo_r[0]}) +
+        $signed({{16{partial_hi_r[0][32]}}, partial_hi_r[0], 16'd0}) +
+        $signed({17'd0, partial_lo_r[1], 16'd0});
     wire signed [64:0] contribution_pair1_w =
-        contribution_partial2_ext_w + (contribution_partial3_ext_w <<< 16);
+        $signed({partial_hi_r[3], partial_lo_r[2]}) +
+        $signed({{16{partial_hi_r[2][32]}}, partial_hi_r[2], 16'd0}) +
+        $signed({17'd0, partial_lo_r[3], 16'd0});
     wire signed [96:0] contribution_pair0_ext_w =
         {{32{contribution_pair0_r[64]}}, contribution_pair0_r};
     wire signed [96:0] contribution_pair1_ext_w =
@@ -168,191 +161,104 @@ module SPU_Q8_Scale_Accum #(
     wire signed [ACC_WIDTH-1:0] accum_next_w =
         accum_prev_r + contribution_shifted_q16_w;
 
+    wire start_scale_ok_w = fp16_is_nonnegative_finite(act_scale_fp16) &&
+                            fp16_is_nonnegative_finite(weight_scale_fp16);
+    wire start_row_ok_w   = (row_id < MAX_ROWS);
+
+    // A new entry is taken in S_IDLE, or back to back while a non-final entry
+    // commits in S_ACCUM.
+    wire start_accept_w = start && ((state_r == S_IDLE) ||
+                                    ((state_r == S_ACCUM) && !last_block_r));
+    wire commit_w = (state_r == S_ACCUM) && !pending_error_r;
+
     assign busy = (state_r != S_IDLE);
 
-    task capture_valid_start;
-        begin
-            raw_r <= raw_in;
-            row_id_r <= row_id;
-            last_block_r <= last_block;
-            product_scale_sig_r <= start_product_scale_sig_w;
+    // -------------------------------------------------------------------------
+    // Data path.  A rejected entry also passes through it, but commit_w keeps
+    // its value away from the accumulator RAM and from the outputs.
+    // -------------------------------------------------------------------------
+    integer slice_i;
+    always @(posedge clk) begin
+        if (start_accept_w) begin
+            raw_r                 <= raw_in;
+            row_id_r              <= row_id;
+            clear_accum_r         <= clear_accum;
+            product_scale_sig_r   <= start_product_scale_sig_w;
             product_scale_shift_r <= start_product_scale_shift_w;
-            clear_accum_r <= clear_accum;
-            pending_error_r <= 1'b0;
-            error <= 1'b0;
-            error_code <= ERR_NONE;
-            state_r <= S_PRODUCT_ALIGN;
         end
-    endtask
 
+        product_scale_q32_r <= product_scale_aligned_w;             // S_PRODUCT_ALIGN
+        for (slice_i = 0; slice_i < 4; slice_i = slice_i + 1) begin // S_RAW_MUL
+            partial_hi_r[slice_i] <= $signed(raw_r[31:16]) *
+                $signed({1'b0, product_scale_q32_r[16*slice_i +: 16]});
+            partial_lo_r[slice_i] <= raw_r[15:0] *
+                product_scale_q32_r[16*slice_i +: 16];
+        end
+        contribution_pair0_r <= contribution_pair0_w;               // S_RAW_PAIR
+        contribution_pair1_r <= contribution_pair1_w;
+        contribution_full_r  <= contribution_join_w;                // S_RAW_JOIN
+    end
+
+    // Accumulator RAM.  The preceding entry commits in S_ACCUM, one clock
+    // before the next entry's read in S_PRODUCT_ALIGN, so consecutive entries
+    // of one row need no bypass.
+    // A commit on the edge of a reset may still store its partial sum; the row
+    // is overwritten by the first block (clear_accum) of the next job.
+    always @(posedge clk) begin
+        if (commit_w)
+            accum_mem[row_id_r] <= accum_next_w;
+        if (state_r == S_PRODUCT_ALIGN)
+            accum_prev_r <= clear_accum_r ? {ACC_WIDTH{1'b0}} : accum_mem[row_id_r];
+    end
+
+    // -------------------------------------------------------------------------
+    // Control and outputs
+    // -------------------------------------------------------------------------
     always @(posedge clk) begin
         if (!resetn) begin
-            state_r <= S_IDLE;
-            raw_r <= 32'sd0;
-            row_id_r <= {ROW_ID_WIDTH{1'b0}};
-            last_block_r <= 1'b0;
-            clear_accum_r <= 1'b0;
+            state_r         <= S_IDLE;
+            last_block_r    <= 1'b0;
             pending_error_r <= 1'b0;
-            product_scale_sig_r <= 22'd0;
-            product_scale_shift_r <= 7'd0;
-            product_scale_q32_r <= 64'd0;
-            contribution_partial0_r <= 49'sd0;
-            contribution_partial1_r <= 49'sd0;
-            contribution_partial2_r <= 49'sd0;
-            contribution_partial3_r <= 49'sd0;
-            contribution_pair0_r <= 65'sd0;
-            contribution_pair1_r <= 65'sd0;
-            contribution_full_r <= 97'sd0;
-            accum_prev_r <= {ACC_WIDTH{1'b0}};
-            entry_done <= 1'b0;
-            out_valid <= 1'b0;
-            out_row_id <= {ROW_ID_WIDTH{1'b0}};
-            out_accum_q16 <= {ACC_WIDTH{1'b0}};
-            error <= 1'b0;
-            error_code <= ERR_NONE;
+            entry_done      <= 1'b0;
+            out_valid       <= 1'b0;
+            out_row_id      <= {ROW_ID_WIDTH{1'b0}};
+            out_accum_q16   <= {ACC_WIDTH{1'b0}};
+            error           <= 1'b0;
+            error_code      <= ERR_NONE;
         end else begin
             entry_done <= 1'b0;
-            out_valid <= 1'b0;
+            out_valid  <= 1'b0;
 
             case (state_r)
-                S_IDLE: begin
-                    if (start) begin
-                        last_block_r <= last_block;
-                        if (!fp16_is_nonnegative_finite(act_scale_fp16) ||
-                            !fp16_is_nonnegative_finite(weight_scale_fp16)) begin
-                            pending_error_r <= 1'b1;
-                            error <= 1'b1;
-                            error_code <= ERR_BAD_SCALE;
-                            state_r <= S_PRODUCT_ALIGN;
-                        end else if (row_id >= MAX_ROWS) begin
-                            pending_error_r <= 1'b1;
-                            error <= 1'b1;
-                            error_code <= ERR_ROW_RANGE;
-                            state_r <= S_PRODUCT_ALIGN;
-                        end else begin
-                            capture_valid_start();
-                        end
-                    end
-                end
-
-                // Normal traffic no longer enters this state.  Keeping the
-                // redirect makes a corrupted/legacy state value fail benignly
-                // into the same pipeline rather than changing state encoding.
-                S_PRODUCT_MUL: begin
-                    state_r <= S_PRODUCT_ALIGN;
-                end
-
-                S_PRODUCT_ALIGN: begin
-                    if (!pending_error_r) begin
-                        product_scale_q32_r <= product_scale_aligned_w;
-                        // The preceding entry committed before this registered
-                        // row read, including a consecutive same-row handoff.
-                        accum_prev_r <= clear_accum_r ?
-                                        {ACC_WIDTH{1'b0}} : accum_mem[row_id_r];
-                    end
-                    state_r <= S_RAW_MUL;
-                end
-
-                S_RAW_MUL: begin
-                    if (!pending_error_r) begin
-                        contribution_partial0_r <= contribution_partial0_w;
-                        contribution_partial1_r <= contribution_partial1_w;
-                        contribution_partial2_r <= contribution_partial2_w;
-                        contribution_partial3_r <= contribution_partial3_w;
-                    end
-                    state_r <= S_RAW_PAIR;
-                end
-
-                S_RAW_PAIR: begin
-                    if (!pending_error_r) begin
-                        contribution_pair0_r <= contribution_pair0_w;
-                        contribution_pair1_r <= contribution_pair1_w;
-                    end
-                    state_r <= S_RAW_JOIN;
-                end
-
+                S_IDLE:          state_r <= S_IDLE;
+                S_PRODUCT_ALIGN: state_r <= S_RAW_MUL;
+                S_RAW_MUL:       state_r <= S_RAW_PAIR;
+                S_RAW_PAIR:      state_r <= S_RAW_JOIN;
                 S_RAW_JOIN: begin
-                    if (!pending_error_r)
-                        contribution_full_r <= contribution_join_w;
                     // Valid and rejected entries retire on the same boundary.
-                    if (!last_block_r)
-                        entry_done <= 1'b1;
-                    state_r <= S_ACCUM;
+                    entry_done <= !last_block_r;
+                    state_r    <= S_ACCUM;
                 end
-
                 S_ACCUM: begin
-                    if (pending_error_r) begin
-                        // Failed entries never touch accumulator RAM.  Preserve
-                        // the same handoff/error retirement boundary as valid lanes.
-                        if (last_block_r) begin
-                            entry_done <= 1'b1;
-                            state_r <= S_IDLE;
-                        end else if (start) begin
-                            last_block_r <= last_block;
-                            if (!fp16_is_nonnegative_finite(act_scale_fp16) ||
-                                !fp16_is_nonnegative_finite(weight_scale_fp16)) begin
-                                pending_error_r <= 1'b1;
-                                error <= 1'b1;
-                                error_code <= ERR_BAD_SCALE;
-                                state_r <= S_PRODUCT_ALIGN;
-                            end else if (row_id >= MAX_ROWS) begin
-                                pending_error_r <= 1'b1;
-                                error <= 1'b1;
-                                error_code <= ERR_ROW_RANGE;
-                                state_r <= S_PRODUCT_ALIGN;
-                            end else begin
-                                capture_valid_start();
-                            end
-                        end else begin
-                            state_r <= S_IDLE;
-                        end
-                    end else begin
-                        // Commit before the next entry's S_PRODUCT_ALIGN read;
-                        // no same-edge accumulator bypass is needed.
-                        accum_mem[row_id_r] <= accum_next_w;
-
-                        if (last_block_r) begin
-                            entry_done <= 1'b1;
-                            out_valid <= 1'b1;
-                            out_row_id <= row_id_r;
-                            out_accum_q16 <= accum_next_w;
-                            state_r <= S_IDLE;
-                        end else if (start) begin
-                            last_block_r <= last_block;
-                            if (!fp16_is_nonnegative_finite(act_scale_fp16) ||
-                                !fp16_is_nonnegative_finite(weight_scale_fp16)) begin
-                                pending_error_r <= 1'b1;
-                                error <= 1'b1;
-                                error_code <= ERR_BAD_SCALE;
-                                state_r <= S_PRODUCT_ALIGN;
-                            end else if (row_id >= MAX_ROWS) begin
-                                pending_error_r <= 1'b1;
-                                error <= 1'b1;
-                                error_code <= ERR_ROW_RANGE;
-                                state_r <= S_PRODUCT_ALIGN;
-                            end else begin
-                                raw_r <= raw_in;
-                                row_id_r <= row_id;
-                                last_block_r <= last_block;
-                                product_scale_sig_r <= start_product_scale_sig_w;
-                                product_scale_shift_r <= start_product_scale_shift_w;
-                                clear_accum_r <= clear_accum;
-                                pending_error_r <= 1'b0;
-                                error <= 1'b0;
-                                error_code <= ERR_NONE;
-                                state_r <= S_PRODUCT_ALIGN;
-                            end
-                        end else begin
-                            state_r <= S_IDLE;
-                        end
+                    entry_done <= last_block_r;
+                    if (commit_w && last_block_r) begin
+                        out_valid     <= 1'b1;
+                        out_row_id    <= row_id_r;
+                        out_accum_q16 <= accum_next_w;
                     end
-                end
-
-                default: begin
                     state_r <= S_IDLE;
-                    pending_error_r <= 1'b0;
                 end
+                default:         state_r <= S_IDLE;
             endcase
+
+            if (start_accept_w) begin
+                last_block_r    <= last_block;
+                pending_error_r <= !start_scale_ok_w || !start_row_ok_w;
+                error           <= !start_scale_ok_w || !start_row_ok_w;
+                error_code      <= !start_scale_ok_w ? ERR_BAD_SCALE :
+                                   !start_row_ok_w   ? ERR_ROW_RANGE : ERR_NONE;
+                state_r         <= S_PRODUCT_ALIGN;
+            end
         end
     end
 

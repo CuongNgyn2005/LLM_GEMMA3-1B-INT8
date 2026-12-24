@@ -48,6 +48,7 @@ module AXI4_Mapping #(
     parameter integer MAX_COL_BEATS            = 128,
     parameter integer MAX_GROUP_Q8_BLOCKS      = 64,
     parameter integer SPU_WORD_DEPTH           = 4096,
+    // Unused.  Kept only because the packaged IP declares this parameter.
     parameter integer SPU_STREAM_TEST_STALL_ENABLE = 0
 ) (
     input  wire                                  clk,
@@ -96,7 +97,7 @@ module AXI4_Mapping #(
     // locations and memory windows are intentionally unchanged.
     localparam [31:0] STREAM_PROTOCOL_VERSION = 32'h0000_0002;
     localparam [31:0] BITSTREAM_ID = 32'h5650_5532; // "VPU2"
-    // P2 ABI v1 proves the VPU->SPU path used by FPGA_PL_SCALE_ENABLE:
+    // P2 ABI v3 identifies the VPU->SPU path used by FPGA_PL_SCALE_ENABLE:
     // SPU_PARAM is 128-bit words at 0x0038_0000, with four packed entries
     // {weight_scale_fp16[31:16], act_scale_fp16[15:0]}, and SPU_OUT is
     // 128-bit rows at 0x0034_0000 carrying {q16_16_accum[79:16], row_id}.
@@ -382,7 +383,7 @@ module AXI4_Mapping #(
     reg [31:0] cfg_spu_aux0_reg;
     reg [31:0] cfg_spu_aux1_reg;
     reg [31:0] cfg_spu_aux2_reg;
-    reg [31:0] cfg_spu_aux3_reg;
+    reg [31:0] cfg_spu_aux3_reg; // read/write register, not used by any SPU mode
     reg [31:0] cfg_stream_mode_reg;
 
     wire core_busy;
@@ -401,26 +402,13 @@ module AXI4_Mapping #(
     wire [31:0] spu_caps;
     wire core_spu_raw_valid;
     wire core_spu_raw_ready;
-    wire signed [31:0] core_spu_raw_data;
-    wire [15:0] core_spu_raw_row;
     wire [15:0] core_spu_raw_block;
     wire [15:0] core_spu_raw_group_blocks;
     wire core_spu_raw_last_block;
     wire core_spu_raw_clear_accum;
     wire [31:0] core_spu_raw_job_id;
     wire core_spu_raw_bank;
-    wire [31:0] core_spu_raw_scale_index;
     wire core_spu_raw_done;
-    wire core_spu_raw_pair_valid;
-    wire signed [31:0] core_spu_raw_pair_data;
-    wire [15:0] core_spu_raw_pair_row;
-    wire [15:0] core_spu_raw_pair_block;
-    wire [15:0] core_spu_raw_pair_group_blocks;
-    wire core_spu_raw_pair_last_block;
-    wire core_spu_raw_pair_clear_accum;
-    wire [31:0] core_spu_raw_pair_job_id;
-    wire core_spu_raw_pair_bank;
-    wire [31:0] core_spu_raw_pair_scale_index;
     wire [7:0] core_spu_raw_lane_valid;
     wire [8*32-1:0] core_spu_raw_lane_data;
     wire [8*16-1:0] core_spu_raw_lane_row;
@@ -501,7 +489,7 @@ module AXI4_Mapping #(
                     reg_read_word32[4]      = 1'b1; // banked job descriptor/ownership registers are available
                     reg_read_word32[5]      = 1'b1; // lossless VPU raw-result ready/valid stream
                     reg_read_word32[6]      = 1'b1; // SPU applies Q8_0 scales and writes row outputs
-                    reg_read_word32[7]      = 1'b1; // P2-v2 retained two-row VPU transport
+                    reg_read_word32[7]      = 1'b1; // multi-row VPU transport
                     reg_read_word32[15:8]   = MAX_GROUP_Q8_BLOCKS_16[7:0];
                     reg_read_word32[31:16]  = RESULT_WORD_DEPTH_32[15:0];
                 end
@@ -619,7 +607,7 @@ module AXI4_Mapping #(
         (wr_decode_addr[15:0] == 16'h00A0) &&
         wr_strb4[0] && wr_data32[2];
     // Port 1 WEIGHT 0x180000-0x1BFFFF is the compact EVEN window.  It is
-    // accepted for writes only; reads keep the legacy range check.
+    // accepted for writes only; reads keep the full range check.
     wire weight_compact_wr_addr = (wr_decode_addr[31:18] == 14'd6);
     wire core_wr_hit =
         wr_decode_en && is_vpu_mem_addr(wr_decode_addr) &&
@@ -816,16 +804,18 @@ module AXI4_Mapping #(
     wire [31:0] spu_rd_index_w = spu_mem_index(rd_req_addr_local);
     reg mmio_spu_rd_en_r;
     reg [1:0] spu_rd_region_r;
-    reg [31:0] spu_rd_index_r;
+    reg [SPU_ADDR_WIDTH-1:0] spu_rd_index_r;
     wire mmio_spu_rd_en = mmio_spu_rd_en_r;
     wire [1:0] spu_rd_region = spu_rd_region_r;
-    wire [31:0] spu_rd_index = spu_rd_index_r;
+    // A read is issued only for an index below SPU_WORD_DEPTH, so the upper
+    // bits are always zero and need no register.
+    wire [31:0] spu_rd_index = {{(32-SPU_ADDR_WIDTH){1'b0}}, spu_rd_index_r};
     wire [AXI_DATA_WIDTH-1:0] spu_rd_data;
     wire spu_rd_valid;
     wire spu_rd_error;
 
-    // SPU windows: a read class of their own (same pipelined mechanism as
-    // the SPU windows, fixed latency inside SPU_Memory).
+    // SPU windows: a read class of their own, pipelined like the SPU RAM
+    // reads, with a fixed latency inside SPU_Memory.
     wire mmio_spu_win_rd_en_w = rd_req_en_r && is_spu_win_addr(rd_req_addr_local);
     reg mmio_spu_win_rd_en_r;
     reg [2:0] spu_win_rd_region_r;
@@ -865,7 +855,6 @@ module AXI4_Mapping #(
     end
     reg rd_pending_r;
     reg [1:0] rd_pending_kind_r;
-    reg rd_pending_error_r;
     reg [AXI_DATA_WIDTH-1:0] rd_pending_reg_data_r;
     wire rd_pending_ready =
         rd_pending_r &&
@@ -884,7 +873,6 @@ module AXI4_Mapping #(
             map_rd_error <= 1'b0;
             rd_pending_r <= 1'b0;
             rd_pending_kind_r <= RD_KIND_REG;
-            rd_pending_error_r <= 1'b0;
             rd_pending_reg_data_r <= {AXI_DATA_WIDTH{1'b0}};
             rd_req_en_r <= 1'b0;
             rd_req_addr_r <= {AXI_ADDR_WIDTH{1'b0}};
@@ -893,7 +881,7 @@ module AXI4_Mapping #(
             core_rd_index_r <= 32'd0;
             mmio_spu_rd_en_r <= 1'b0;
             spu_rd_region_r <= SPU_REGION_IN;
-            spu_rd_index_r <= 32'd0;
+            spu_rd_index_r <= {SPU_ADDR_WIDTH{1'b0}};
             mmio_spu_win_rd_en_r <= 1'b0;
             spu_win_rd_region_r <= 3'd0;
             spu_win_rd_index_r <= 13'd0;
@@ -912,7 +900,7 @@ module AXI4_Mapping #(
             end
             if (mmio_spu_rd_en_w) begin
                 spu_rd_region_r <= spu_rd_region_w;
-                spu_rd_index_r  <= spu_rd_index_w;
+                spu_rd_index_r  <= spu_rd_index_w[SPU_ADDR_WIDTH-1:0];
             end
             mmio_spu_win_rd_en_r <= mmio_spu_win_rd_en_w;
             if (mmio_spu_win_rd_en_w) begin
@@ -928,11 +916,6 @@ module AXI4_Mapping #(
                     rd_pending_kind_r <= RD_KIND_REG;
                 else
                     rd_pending_kind_r <= RD_KIND_ERROR;
-                rd_pending_error_r <= (!is_reg_addr(rd_req_addr_local)) &&
-                                       (!(is_result_addr(rd_req_addr_local) &&
-                                          mem_index_in_range(rd_req_addr_local))) &&
-                                       (!(is_spu_mem_addr(rd_req_addr_local) &&
-                                          spu_mem_index_in_range(rd_req_addr_local)));
                 rd_pending_reg_data_r <= reg_read_data(rd_req_addr_local);
             end else if (rd_pending_ready) begin
                 rd_pending_r <= 1'b0;
@@ -953,7 +936,7 @@ module AXI4_Mapping #(
                     map_rd_error <= core_rd_error || (!core_rd_valid);
                 end else begin
                     map_rd_data  <= rd_pending_reg_data_r;
-                    map_rd_error <= rd_pending_error_r;
+                    map_rd_error <= (rd_pending_kind_r == RD_KIND_ERROR);
                 end
             end
         end
@@ -998,26 +981,13 @@ module AXI4_Mapping #(
         .done_job_id       (core_done_job_id),
         .spu_raw_valid     (core_spu_raw_valid),
         .spu_raw_ready     (core_spu_raw_ready),
-        .spu_raw_data      (core_spu_raw_data),
-        .spu_raw_row       (core_spu_raw_row),
         .spu_raw_block     (core_spu_raw_block),
         .spu_raw_group_blocks(core_spu_raw_group_blocks),
         .spu_raw_last_block(core_spu_raw_last_block),
         .spu_raw_clear_accum(core_spu_raw_clear_accum),
         .spu_raw_job_id    (core_spu_raw_job_id),
         .spu_raw_bank      (core_spu_raw_bank),
-        .spu_raw_scale_index(core_spu_raw_scale_index),
         .spu_raw_done      (core_spu_raw_done),
-        .spu_raw_pair_valid(core_spu_raw_pair_valid),
-        .spu_raw_pair_data (core_spu_raw_pair_data),
-        .spu_raw_pair_row  (core_spu_raw_pair_row),
-        .spu_raw_pair_block(core_spu_raw_pair_block),
-        .spu_raw_pair_group_blocks(core_spu_raw_pair_group_blocks),
-        .spu_raw_pair_last_block(core_spu_raw_pair_last_block),
-        .spu_raw_pair_clear_accum(core_spu_raw_pair_clear_accum),
-        .spu_raw_pair_job_id(core_spu_raw_pair_job_id),
-        .spu_raw_pair_bank(core_spu_raw_pair_bank),
-        .spu_raw_pair_scale_index(core_spu_raw_pair_scale_index),
         .spu_raw_lane_valid(core_spu_raw_lane_valid),
         .spu_raw_lane_data(core_spu_raw_lane_data),
         .spu_raw_lane_row(core_spu_raw_lane_row),
@@ -1064,10 +1034,7 @@ module AXI4_Mapping #(
     SPU_Top #(
         .AXI_DATA_WIDTH (AXI_DATA_WIDTH),
         .WORD_DEPTH     (SPU_WORD_DEPTH),
-        .SCALE_ACCUM_ROWS (MAX_ROWS),
-        .PRECOMPUTED_SCALE_INDEX (1),
-        .STREAM_TEST_STALL_ENABLE (SPU_STREAM_TEST_STALL_ENABLE),
-        .VPU_BUNDLE8_ENABLE (1)
+        .SCALE_ACCUM_ROWS (MAX_ROWS)
     ) u_spu (
         .clk             (clk),
         .resetn          (resetn),
@@ -1079,7 +1046,6 @@ module AXI4_Mapping #(
         .spu_aux0        (cfg_spu_aux0_reg),
         .spu_aux1        (cfg_spu_aux1_reg),
         .spu_aux2        (cfg_spu_aux2_reg),
-        .spu_aux3        (cfg_spu_aux3_reg),
         .spu_busy        (spu_busy),
         .spu_done        (spu_done),
         .spu_error       (spu_error),
@@ -1088,26 +1054,13 @@ module AXI4_Mapping #(
         .stream_split_scale_enable(cfg_stream_mode_reg[0]),
         .vpu_raw_valid   (core_spu_raw_valid),
         .vpu_raw_ready   (core_spu_raw_ready),
-        .vpu_raw_data    (core_spu_raw_data),
-        .vpu_raw_row     (core_spu_raw_row),
         .vpu_raw_block   (core_spu_raw_block),
         .vpu_raw_group_blocks(core_spu_raw_group_blocks),
         .vpu_raw_last_block(core_spu_raw_last_block),
         .vpu_raw_clear_accum(core_spu_raw_clear_accum),
         .vpu_raw_job_id  (core_spu_raw_job_id),
         .vpu_raw_bank    (core_spu_raw_bank),
-        .vpu_raw_scale_index(core_spu_raw_scale_index),
         .vpu_raw_done    (core_spu_raw_done),
-        .vpu_raw_pair_valid(core_spu_raw_pair_valid),
-        .vpu_raw_pair_data(core_spu_raw_pair_data),
-        .vpu_raw_pair_row(core_spu_raw_pair_row),
-        .vpu_raw_pair_block(core_spu_raw_pair_block),
-        .vpu_raw_pair_group_blocks(core_spu_raw_pair_group_blocks),
-        .vpu_raw_pair_last_block(core_spu_raw_pair_last_block),
-        .vpu_raw_pair_clear_accum(core_spu_raw_pair_clear_accum),
-        .vpu_raw_pair_job_id(core_spu_raw_pair_job_id),
-        .vpu_raw_pair_bank(core_spu_raw_pair_bank),
-        .vpu_raw_pair_scale_index(core_spu_raw_pair_scale_index),
         .vpu_raw_lane_valid(core_spu_raw_lane_valid),
         .vpu_raw_lane_data(core_spu_raw_lane_data),
         .vpu_raw_lane_row(core_spu_raw_lane_row),

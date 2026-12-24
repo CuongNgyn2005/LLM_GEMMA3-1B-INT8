@@ -4,20 +4,15 @@
  * Description : Four dual-port on-chip RAM windows for the Scalar Processing
  *               Unit.
  *
- * The previous implementation selected one of four Verilog arrays through a
- * task/function.  That dynamic array selection prevents Vivado from inferring
- * RAM and expands every 128-bit word into registers and muxes.  This version
- * instantiates one Dual_Port_BRAM per window (two half-depth banks for PARAM),
- * so each window has a static RAM implementation with a synchronous MMIO port
- * and a synchronous SPU port.
+ * One Dual_Port_BRAM per window (two half-depth banks for PARAM), each with
+ * synchronous ports:
  *
- * Port A: AXI4_Mapping/MMIO (CPU or DMA visible).
- * Port B: SPU_Controller (on-chip operator dataflow).
+ * Port A: AXI4_Mapping/MMIO (CPU or DMA visible), shared with the second
+ *         stream port (core2) of SPU_VPU_Stream8.
+ * Port B: SPU_Controller reads and the first stream port (core); on SCRATCH
+ *         also the activation-scale read (core3).
  *
- * All four windows use BRAM in this bring-up revision.  The VPU continues to
- * use URAM for its streaming weight tile.  A future scratch-URAM revision must
- * adopt a simple-dual-port ownership protocol before changing USE_URAM, because
- * the current SPU contract permits either port to read or byte-write a window.
+ * The windows use BRAM, not URAM: both ports read and byte-write a window.
  *-----------------------------------------------------------------------------
  */
 
@@ -50,26 +45,20 @@ module SPU_Local_Memory #(
     input  wire [AXI_DATA_WIDTH-1:0]         core_wdata,
     input  wire [(AXI_DATA_WIDTH/8)-1:0]     core_wstrb,
     output wire [AXI_DATA_WIDTH-1:0]         core_rdata,
-    output wire [AXI_DATA_WIDTH-1:0]         param_core_rdata
-,
-    // P2-v2 claims the MMIO-side port only while the paired stream performs
-    // its second scale read or second SPU_OUT write.  Host software must wait
-    // for stream quiescence before reuse; this arbitration also prevents an
-    // unsafe host access from colliding with the live paired lane.
+    output wire [AXI_DATA_WIDTH-1:0]         param_core_rdata,
+
+    // Second stream port: the odd-lane scale read or the odd-row SPU_OUT
+    // write.  It uses port A and has priority over MMIO there.
     input  wire                              core2_en,
     input  wire                              core2_we,
     input  wire [1:0]                        core2_region,
     input  wire [31:0]                       core2_index,
     input  wire [AXI_DATA_WIDTH-1:0]         core2_wdata,
     input  wire [(AXI_DATA_WIDTH/8)-1:0]     core2_wstrb,
-    output wire [AXI_DATA_WIDTH-1:0]         core2_rdata,
     output wire [AXI_DATA_WIDTH-1:0]         param_mm_rdata,
 
-    // P3 split-scale path.  The existing core port reads the primary
-    // immutable scale from PARAM while this independent scratch-port read
-    // fetches the dynamic activation scale.  This is deliberately restricted
-    // to SCRATCH so it cannot steal a PARAM/OUT port from the retained P2
-    // companion lane.
+    // P3 split-scale path: reads the activation scales from SCRATCH while
+    // the core and core2 ports read the weight scales from PARAM.
     input  wire                              core3_scratch_en,
     input  wire [31:0]                       core3_scratch_index,
     output wire [AXI_DATA_WIDTH-1:0]         core3_scratch_rdata,
@@ -91,7 +80,6 @@ module SPU_Local_Memory #(
 
     reg [1:0] mm_rd_region_r;
     reg [1:0] core_region_r;
-    reg [1:0] core2_region_r;
 
     wire mm_wr_index_ok = (mm_wr_index < WORD_DEPTH);
     wire mm_rd_index_ok = (mm_rd_index < WORD_DEPTH);
@@ -114,11 +102,9 @@ module SPU_Local_Memory #(
     wire core3_scratch_index_ok = (core3_scratch_index < WORD_DEPTH);
     wire [ADDR_WIDTH-1:0] core3_scratch_addr = core3_scratch_index[ADDR_WIDTH-1:0];
 
-    // Port A is shared by MMIO and the retained paired-stream lane.  A
-    // selected owner supplies enable, write-enable, address and data as one
-    // indivisible bundle.  In particular, an MMIO write must never borrow a
-    // core2 read address with MMIO write strobes/data.  The policy is safe
-    // serialization: reject and count a colliding MMIO write.  PARAM has one
+    // Port A is shared by MMIO and core2.  The selected owner supplies
+    // enable, write strobes, address and data together.  An MMIO write that
+    // collides with core2 is rejected and counted.  PARAM has one
     // port A per bank, so an MMIO write collides there only when core2 uses the
     // same bank; staging the inactive bank overlaps the live P3 PARAM reads.
     wire mm_wr_bank = (mm_wr_index >= BANK_WORD_DEPTH);
@@ -162,12 +148,6 @@ module SPU_Local_Memory #(
         (core_region_r == REGION_PARAM)   ? param_core_rdata :
         (core_region_r == REGION_SCRATCH) ? scratch_core_rdata :
                                          {AXI_DATA_WIDTH{1'b0}};
-    assign core2_rdata =
-        (core2_region_r == REGION_IN)      ? in_mm_rdata :
-        (core2_region_r == REGION_OUT)     ? out_mm_rdata :
-        (core2_region_r == REGION_PARAM)   ? param_mm_rdata :
-        (core2_region_r == REGION_SCRATCH) ? scratch_mm_rdata :
-                                          {AXI_DATA_WIDTH{1'b0}};
     assign core3_scratch_rdata = scratch_core_rdata;
 
     Dual_Port_BRAM #(
@@ -262,7 +242,6 @@ module SPU_Local_Memory #(
             mm_rd_valid <= 1'b0;
             mm_rd_error <= 1'b0;
             core_region_r <= REGION_PARAM;
-            core2_region_r <= 2'b00;
             param_core_bank_r <= 1'b0;
             param_core2_bank_r <= 1'b0;
             param_mm_bank_r <= 1'b0;
@@ -273,8 +252,6 @@ module SPU_Local_Memory #(
             mm_rd_error <= mm_rd_en && !mm_rd_index_ok;
             if (core_en)
                 core_region_r <= core_region;
-            if (core2_en)
-                core2_region_r <= core2_region;
             if (core_param_en)
                 param_core_bank_r <= core_param_bank_w;
             if (core2_param_en)

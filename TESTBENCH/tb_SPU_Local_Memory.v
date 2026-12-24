@@ -71,7 +71,9 @@ module tb_SPU_Local_Memory #(parameter AUTO_FINISH = 1)(output reg completed = 0
         .core2_index(core2_index),
         .core2_wdata(core2_wdata),
         .core2_wstrb(core2_wstrb),
+`ifndef KR260_BUNDLE8_ONLY
         .core2_rdata(core2_rdata),
+`endif
         .param_mm_rdata(param_mm_rdata),
         .core3_scratch_en(core3_scratch_en),
         .core3_scratch_index(core3_scratch_index),
