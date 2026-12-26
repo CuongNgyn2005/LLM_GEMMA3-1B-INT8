@@ -14,21 +14,20 @@
  * - The BRAM branch keeps byte-granular writes, which preserves AXI WSTRB
  *   behavior and allows GEMV to update a single INT32 result lane inside a
  *   128-bit result word.
- * - The URAM branch is for weight storage.  It uses XPM UltraRAM as simple
- *   dual-port memory: Port A writes whole 32-bit words from AXI (a word
- *   is written only when its four strobes are all set; DWIDTH must be a
- *   multiple of 32), and
- *   Port B is the compute read port.  This matches the real access pattern and
- *   prevents paired GEMV reads from inferring a true-dual-port UltraRAM.
+ * - The USE_URAM branch is for weight storage.  XCZU9EG has no UltraRAM, so on
+ *   ZCU102 this branch is block RAM; the parameter keeps its KR260 name so that
+ *   the modules above stay identical.  It is an XPM simple dual-port memory:
+ *   Port A writes whole 32-bit words from AXI (a word is written only when its
+ *   four strobes are all set; DWIDTH must be a multiple of 32), and Port B is
+ *   the compute read port.
  * - Reads are synchronous.
  * - OUTPUT_REG optionally adds one registered output stage for timing closure
  *   when a BRAM output drives the GEMV/PMAU pipeline.
  *
  * In the full RTL system, instances of this wrapper hold CPU/DMA-loaded
  * activation and weight data before compute, and store GEMV/PMAU results for
- * CPU/DMA readback.  USE_URAM selects the intended FPGA memory primitive:
- * 0 uses BRAM-style read-first memory, 1 uses URAM-style simple-dual-port
- * UltraRAM for weight storage.
+ * CPU/DMA readback.  USE_URAM selects the memory style: 0 is inferred
+ * byte-write read-first BRAM, 1 is the XPM simple-dual-port weight memory.
  *-----------------------------------------------------------------------------
  */
 
@@ -59,22 +58,22 @@ module Dual_Port_BRAM #(
     localparam integer DEPTH      = (1 << AWIDTH);
 
     generate
-        if (USE_URAM != 0) begin : GEN_ULTRA_RAM
-            localparam integer URAM_READ_LATENCY = (OUTPUT_REG != 0) ? 2 : 1;
+        if (USE_URAM != 0) begin : GEN_WEIGHT_RAM
+            localparam integer WEIGHT_READ_LATENCY = (OUTPUT_REG != 0) ? 2 : 1;
 
             // Weight leaves have exactly one writer (A) and one reader (B).
             // P2 selects separate row-parity leaves for the primary and
             // companion rows, so it never needs a second read port on a leaf.
             // Write granularity is one 32-bit word, independent of DWIDTH.
-            wire [BYTE_COUNT-1:0] uram_wea;
-            genvar uram_word_g;
-            for (uram_word_g = 0; uram_word_g < DWIDTH/32; uram_word_g = uram_word_g + 1) begin : GEN_URAM_WORD_WE
-                assign uram_wea[4*uram_word_g +: 4] = {4{ena && (&wea[4*uram_word_g +: 4])}};
+            wire [BYTE_COUNT-1:0] word_wea;
+            genvar word_g;
+            for (word_g = 0; word_g < DWIDTH/32; word_g = word_g + 1) begin : GEN_WORD_WE
+                assign word_wea[4*word_g +: 4] = {4{ena && (&wea[4*word_g +: 4])}};
             end
 
             xpm_memory_sdpram #(
                 .MEMORY_SIZE        (DEPTH * DWIDTH),
-                .MEMORY_PRIMITIVE   ("ultra"),
+                .MEMORY_PRIMITIVE   ("block"),
                 .CLOCKING_MODE      ("common_clock"),
                 .ECC_MODE           ("no_ecc"),
                 .MEMORY_INIT_FILE   ("none"),
@@ -95,17 +94,17 @@ module Dual_Port_BRAM #(
                 .RST_MODE_A         ("SYNC"),
                 .READ_DATA_WIDTH_B  (DWIDTH),
                 .READ_RESET_VALUE_B ("0"),
-                .READ_LATENCY_B     (URAM_READ_LATENCY),
-                // Port B is compute-read-only.  Vivado 2022.2 permits
-                // UltraRAM SDP to model read-first or write-first here, but
-                // rejects no-change even though no B-side write exists.
+                .READ_LATENCY_B     (WEIGHT_READ_LATENCY),
+                // Port B only reads.  read_first with a common clock returns
+                // the old word when a read meets a write of the same address,
+                // as the KR260 UltraRAM does.
                 .WRITE_MODE_B       ("read_first"),
                 .RST_MODE_B         ("SYNC")
-            ) u_xpm_ultra_ram (
+            ) u_xpm_weight_ram (
                 .sleep          (1'b0),
                 .clka           (clka),
                 .ena            (ena),
-                .wea            (uram_wea),
+                .wea            (word_wea),
                 .addra          (addra),
                 .dina           (dina),
                 .injectsbiterra (1'b0),

@@ -3,13 +3,17 @@
  * Module      : SPU_Memory
  * Description : SPU FP32 windows of TASK exp1 section 3.1.
  *
- *   region 0 INB  : 4096 x 128-bit, xpm URAM (2 URAM)      0x0040_0000
- *   region 1 OUT  : 4096 x 128-bit, xpm URAM (2 URAM)      0x0041_0000
+ *   region 0 INB  : 4096 x 128-bit, xpm block RAM           0x0040_0000
+ *   region 1 OUT  : 4096 x 128-bit, xpm block RAM           0x0041_0000
  *   region 2 ROPE :  128 x 128-bit, register array          0x0042_0000
  *   region 3 MASK :  128 x 128-bit, register array          0x0042_1000
- *   region 4 GELU : 8192 x 128-bit (8 fp16 per word), two  0x0043_0000
- *                   xpm URAM copies (4 URAM each) so GEGLU gets four
+ *   region 4 GELU : 8192 x 128-bit (8 fp16 per word), two   0x0043_0000
+ *                   xpm block RAM copies so GEGLU gets four
  *                   lookups per cycle.
+ *
+ * XCZU9EG has no UltraRAM, so ZCU102 uses block RAM here.  Both ports are
+ * read_first on one clock: a read that meets a write of the same address on
+ * the other port returns the old word.
  *
  * Host (AXI) side: one write and one read per cycle (on different ports),
  * all regions, only while
@@ -101,7 +105,7 @@ module SPU_Memory #(
         .ECC_MODE("no_ecc"),
         .MEMORY_INIT_FILE("none"), .MEMORY_INIT_PARAM("0"),
         .MEMORY_OPTIMIZATION("true"),
-        .MEMORY_PRIMITIVE("ultra"),
+        .MEMORY_PRIMITIVE("block"),
         .MEMORY_SIZE(4096*128),
         .MESSAGE_CONTROL(0),
         .READ_DATA_WIDTH_A(128), .READ_DATA_WIDTH_B(128),
@@ -113,7 +117,7 @@ module SPU_Memory #(
         .USE_MEM_INIT(0),
         .WAKEUP_TIME("disable_sleep"),
         .WRITE_DATA_WIDTH_A(128), .WRITE_DATA_WIDTH_B(128),
-        .WRITE_MODE_A("no_change"), .WRITE_MODE_B("no_change")
+        .WRITE_MODE_A("read_first"), .WRITE_MODE_B("read_first")
     ) u_inb (
         .clka(clk), .clkb(clk), .rsta(1'b0), .rstb(1'b0), .sleep(1'b0),
         .ena(1'b1), .regcea(1'b1),
@@ -147,7 +151,7 @@ module SPU_Memory #(
         .ECC_MODE("no_ecc"),
         .MEMORY_INIT_FILE("none"), .MEMORY_INIT_PARAM("0"),
         .MEMORY_OPTIMIZATION("true"),
-        .MEMORY_PRIMITIVE("ultra"),
+        .MEMORY_PRIMITIVE("block"),
         .MEMORY_SIZE(4096*128),
         .MESSAGE_CONTROL(0),
         .READ_DATA_WIDTH_A(128), .READ_DATA_WIDTH_B(128),
@@ -159,7 +163,7 @@ module SPU_Memory #(
         .USE_MEM_INIT(0),
         .WAKEUP_TIME("disable_sleep"),
         .WRITE_DATA_WIDTH_A(128), .WRITE_DATA_WIDTH_B(128),
-        .WRITE_MODE_A("no_change"), .WRITE_MODE_B("no_change")
+        .WRITE_MODE_A("read_first"), .WRITE_MODE_B("read_first")
     ) u_out (
         .clka(clk), .clkb(clk), .rsta(1'b0), .rstb(1'b0), .sleep(1'b0),
         .ena(1'b1), .regcea(1'b1),
@@ -194,7 +198,7 @@ module SPU_Memory #(
                 .ECC_MODE("no_ecc"),
                 .MEMORY_INIT_FILE("none"), .MEMORY_INIT_PARAM("0"),
                 .MEMORY_OPTIMIZATION("true"),
-                .MEMORY_PRIMITIVE("ultra"),
+                .MEMORY_PRIMITIVE("block"),
                 .MEMORY_SIZE(8192*128),
                 .MESSAGE_CONTROL(0),
                 .READ_DATA_WIDTH_A(128), .READ_DATA_WIDTH_B(128),
@@ -206,7 +210,7 @@ module SPU_Memory #(
                 .USE_MEM_INIT(0),
                 .WAKEUP_TIME("disable_sleep"),
                 .WRITE_DATA_WIDTH_A(128), .WRITE_DATA_WIDTH_B(128),
-                .WRITE_MODE_A("no_change"), .WRITE_MODE_B("no_change")
+                .WRITE_MODE_A("read_first"), .WRITE_MODE_B("read_first")
             ) u_gelu (
                 .clka(clk), .clkb(clk), .rsta(1'b0), .rstb(1'b0), .sleep(1'b0),
                 .ena(1'b1), .regcea(1'b1),
@@ -226,7 +230,6 @@ module SPU_Memory #(
     // ------------------------------------------------------------------
     // ROPE and MASK: 128 x 128-bit (2 KiB each) LUTRAM, one write (host)
     // and one read (host when idle, controller when busy), READ_LAT read.
-    // Kept out of block RAM: the integrated design has BRAM 104/144.
     // ------------------------------------------------------------------
     (* ram_style = "distributed" *) reg [127:0] rope_mem [0:127];
     (* ram_style = "distributed" *) reg [127:0] mask_mem [0:127];
